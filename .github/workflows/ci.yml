@@ -1,0 +1,94 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  test:
+    name: ${{ matrix.os }} / Python ${{ matrix.python }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-24.04-arm, macos-latest]
+        python: ["3.10", "3.11", "3.12", "3.13", "3.14"]
+    env:
+      TREE2C_TEST_CFLAGS: -O2 -ffp-contract=fast
+    steps:
+      - name: numpy libm path for f64 exp/log/power on AVX512 runners (names of all numpy versions)
+        if: runner.arch == 'X64'
+        run: echo "NPY_DISABLE_CPU_FEATURES=X86_V4 AVX512F AVX512_SKX" >> "$GITHUB_ENV"
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: ${{ matrix.python }}
+      - name: OpenMP runtime for XGBoost and LightGBM (macOS)
+        if: runner.os == 'macOS'
+        run: brew install libomp
+      - name: Install
+        run: python -m pip install ".[xgboost,lightgbm,data,test]" scikit-learn   # wrappers need scikit-learn; 1.7 on Python 3.10
+      - name: tl2cgen for the comparison check (one job)
+        if: matrix.os == 'ubuntu-24.04' && matrix.python == '3.12'
+        run: python -m pip install tl2cgen==1.0.0 treelite==4.6.1
+      # a failed suite does not stop the others
+      - name: IR
+        run: python -m tree2c.tests.test_ir
+      - name: Engine
+        if: ${{ !cancelled() }}
+        run: python -m tree2c.tests.test_engine --fuzz 200
+      - name: XGBoost
+        if: ${{ !cancelled() }}
+        run: python -m tree2c.tests.test_xgboost
+      - name: LightGBM
+        if: ${{ !cancelled() }}
+        run: python -m tree2c.tests.test_lightgbm
+      - name: scikit-learn (1.8 and later, Python >= 3.11)
+        if: ${{ !cancelled() && matrix.python != '3.10' }}
+        run: python -m tree2c.tests.test_sklearn
+      - name: build end to end
+        if: ${{ !cancelled() }}
+        run: python -m tree2c.tests.test_build
+      - name: Project checks
+        if: ${{ !cancelled() }}
+        run: python -m tree2c.tests.test_project
+
+  clang:
+    name: clang / Python 3.14
+    runs-on: ubuntu-24.04
+    env:
+      TREE2C_TEST_CC: clang
+      TREE2C_TEST_CXX: clang++
+      TREE2C_TEST_CFLAGS: -O2 -march=x86-64-v3 -ffp-contract=fast   # FMA contraction on x86; fixed CPU level: runner CPUs differ
+      NPY_DISABLE_CPU_FEATURES: X86_V4 AVX512F AVX512_SKX
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.14"
+      - name: Install
+        run: python -m pip install ".[xgboost,lightgbm,sklearn,data,test]"
+      - name: Engine
+        run: python -m tree2c.tests.test_engine --fuzz 200
+      - name: scikit-learn
+        run: python -m tree2c.tests.test_sklearn
+
+  i386:
+    name: 32-bit x86 (SSE2) / Python 3.14
+    runs-on: ubuntu-24.04
+    env:
+      TREE2C_TEST_CC: gcc -m32 -msse2 -mfpmath=sse
+      TREE2C_TEST_CXX: g++ -m32 -msse2 -mfpmath=sse
+      TREE2C_TEST_CFLAGS: -O2
+      TREE2C_TEST_LIBM_ULP: "4"
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.14"
+      - name: 32-bit compiler support
+        run: sudo apt-get update && sudo apt-get install -y gcc-multilib g++-multilib
+      - name: Install
+        run: python -m pip install .
+      - name: Engine
+        run: python -m tree2c.tests.test_engine --fuzz 200
