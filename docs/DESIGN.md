@@ -96,7 +96,8 @@ Environment variables:
 | `TREE2C_TEST_ARM32_CC` | test_project | 32-bit ARM clang command for the NEON check |
 
 CI (`.github/workflows/ci.yml`):
-- Linux x86_64, Linux ARM64, macOS; Python 3.10 to 3.14; all suites. test_sklearn on Python ≥ 3.11 (scikit-learn ≥ 1.8).
+- Linux x86_64, Linux ARM64, macOS; Python 3.11 to 3.14; all suites.
+- Skipped when only `.md` files or `LICENSE` change.
 - tl2cgen comparison in test_project: Linux x86_64, Python 3.12. The 32-bit ARM NEON check needs zig (local only).
 - x86_64 jobs set `NPY_DISABLE_CPU_FEATURES` so numpy uses libm for f64 `exp`, `log`, `power` on AVX512 runners ([COMPATIBILITY.md](COMPATIBILITY.md) §2).
 - Linux x86_64 with clang and `-march=x86-64-v3` (FMA contraction): test_engine, test_sklearn.
