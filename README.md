@@ -12,16 +12,14 @@ Converts trained tree ensembles (XGBoost, LightGBM, scikit-learn) into one C hea
 ## Install
 
 ```bash
-git clone https://github.com/sukwoo1414/tree2c
-cd tree2c
-pip install .                              # numpy only
-pip install ".[xgboost,lightgbm,data]"     # with optional extras
+pip install tree2c                              # numpy only
+pip install "tree2c[xgboost,lightgbm,data]"     # with optional extras
 ```
 
 - A C and a C++ compiler on the build machine (default `gcc` and `g++`; clang works).
 - Building from an XGBoost or LightGBM model file needs that library: the expected values come from it. Without it, build from a tree2c JSON file made by `export` on a machine that has the library.
 - Extras: `xgboost`, `lightgbm`, `sklearn` (scikit-learn), `data` (pandas and pyarrow, for `.parquet`, `.csv`, `.feather` data files), `test` (pyflakes).
-- Without installing: run `python -m tree2c ...` from the repository root.
+- From source: `git clone https://github.com/sukwoo1414/tree2c`, then `pip install .` or run `python -m tree2c ...` from the repository root.
 
 ## Supported versions
 
