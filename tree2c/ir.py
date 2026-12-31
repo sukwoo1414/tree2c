@@ -399,6 +399,18 @@ def _verify_tree(m, t, w, fin, exact):
             _need(len(ins) == len(ws) and all(0 <= j < ni for j in ins), w, "6.4 lin input indices or lengths invalid")
 
 
+def tree_depth(t):
+    """Maximum number of internal nodes on a root-to-leaf path."""
+    if not t["slot"]:
+        return 0
+    d, st = 0, [(0, 1)]
+    while st:
+        j, k = st.pop()
+        d = max(d, k)
+        st += [(c, k + 1) for c in (t["left"][j], t["right"][j]) if c >= 0]
+    return d
+
+
 def n_trees(m, k):
     """Number of trees adding to output k (vector leaf trees add to all outputs). Denominator of the mean."""
     return sum(1 for t in m["trees"] if t.get("out", k) == k)

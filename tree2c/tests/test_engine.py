@@ -18,7 +18,7 @@ import time
 import numpy as np
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
-from tree2c import engine, ir as I  # noqa: E402
+from tree2c import engine, ir as I, layouts  # noqa: E402
 
 # Compiler, optimization flags and run command come from environment variables (space-separated commands): TREE2C_TEST_CC, TREE2C_TEST_CXX
 # (default gcc, g++; e.g. "zig cc -target aarch64-linux-musl"), TREE2C_TEST_CFLAGS, TREE2C_TEST_RUN (prefix of the executable, e.g. qemu-aarch64).
@@ -419,12 +419,12 @@ def api_checks(rng):
     errs = []
     zero = {"inputs": ["x0", "x1"], "dtype": {"input": "f64", "acc": "f64"}, "n_out": 1, "test_op": "<=", "slots": [{"in": 0}, {"in": 1}],
             "trees": [], "base": [0.0], "reduce": "sum"}
-    D = engine.MAX_DEPTH_CBT
+    D = layouts.Cbt.MAX_DEPTH
     full = dict(zero, trees=[dict(rand_tree(rng, 2, D, 0.0, lambda: 0.5, True), out=0, test=[0.5] * (2 ** D - 1))])
     chain = dict(zero, trees=[{"slot": [0] * D, "test": [0.5] * D, "miss_left": [1] * D, "left": [-1 - j for j in range(D)],
                                "right": list(range(1, D)) + [-1 - D], "leaf": [0.5] * (D + 1), "out": 0}])      # one node per level: cbt pads it to 4095 nodes
     cat, big = [dict(zero, trees=[{"slot": [0], "test": [[1, c]], "miss_left": [0], "left": [-1], "right": [-2], "leaf": [1.0, 2.0], "out": 0}] * 4)
-                for c in (70000, engine.PACKED_SET_BYTES)]
+                for c in (70000, layouts.Packed.MAX_SET_BYTES)]
     for kw in ({"layout": "CBT"}, {"model_id": 'a"b'}, {"model_id": "a\\b"}, {"model_id": "a\nb"}, {"model_id": "a??/"}, {"model_id": "a b"}):
         try:
             engine.gen_header(full, "m", **kw)

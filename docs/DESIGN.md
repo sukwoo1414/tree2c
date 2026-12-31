@@ -12,7 +12,9 @@ original model → front end → IR → engine → candidate headers → build (
 | `tree2c/from_lightgbm.py` | LightGBM text model, Booster, wrappers → IR; LightGBM expected values |
 | `tree2c/from_sklearn.py` | scikit-learn estimators → IR; scikit-learn expected values |
 | `tree2c/ir.py` | IR read/write (tree2c JSON), validation, reference interpreter (`predict`), synthetic boundary rows (`test_rows`) |
-| `tree2c/engine.py` | IR → C header (`cbt`, `packed`, `flat` layouts) |
+| `tree2c/engine.py` | IR → C header: input conversion, sum, output transform, API functions |
+| `tree2c/layouts.py` | tree layouts, one class each (`Cbt`, `Packed`, `Flat`): arrays, slot reading, tree walk, `auto` rule |
+| `tree2c/ctext.py` | C literals and array declarations |
 | `tree2c/build.py` | build, check, export: model loading, test rows, expected values, candidate selection, output files |
 | `tree2c/selftest.py` | self-test: C source, test vector, compile and run |
 | `tree2c/__main__.py` | command line |
@@ -40,6 +42,8 @@ One header per model. Each function call runs three steps.
 - Sub-models (scikit-learn GB init with a model) get their own arrays and code, with the same chain count as the outer model.
 
 ## 3. Layouts
+
+One class per layout in `layouts.py`, with the interface of the base class `Layout`. The engine calls a layout only through this interface, and layouts do not refer to each other. Adding a layout: a subclass of `Layout` and an entry in `LAYOUTS`.
 
 `cbt` (complete binary tree):
 - Each tree padded to a complete binary tree of depth D. Padding nodes have threshold +inf on a constant-zero slot and always go left.

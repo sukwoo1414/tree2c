@@ -7,8 +7,8 @@ import subprocess
 
 import numpy as np
 
-from . import engine
 from . import ir as I
+from .ctext import C_TYPE, SIZE
 
 
 class BuildError(Exception):
@@ -22,7 +22,7 @@ def write_testvec(path, mid, X, api, acc, margin, out, ntime):
     with open(path, "wb") as f:
         f.write(b"TREE2CV2")
         f.write(np.array([ni, margin.shape[1] if margin is not None else 0, out.shape[1] if out is not None else 0, n,
-                          margin is not None, out is not None, ntime, engine.SIZE[api], engine.SIZE[acc]], np.uint32).tobytes())
+                          margin is not None, out is not None, ntime, SIZE[api], SIZE[acc]], np.uint32).tobytes())
         f.write(mid.encode())
         f.write(np.ascontiguousarray(X, I.DT[api]).tobytes())
         for v in (margin, out):
@@ -229,7 +229,7 @@ int main(int argc, char **argv) {
 def gen_selftest(name, stem, api, acc, ulp):
     """Self-test C source. ulp = output ulp tolerance (integer >= 0, checked by build)."""
     return (SELFTEST.replace("@STEM@", stem).replace("@NAME@", name).replace("@P@", name.upper()).replace("@ULP@", str(int(ulp)))
-            .replace("@T@", engine.C_TYPE[api]).replace("@A@", engine.C_TYPE[acc]))
+            .replace("@T@", C_TYPE[api]).replace("@A@", C_TYPE[acc]))
 
 
 # ---------------------------------------------------------------- compile, run

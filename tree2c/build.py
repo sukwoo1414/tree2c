@@ -15,14 +15,14 @@ import time
 
 import numpy as np
 
-from . import engine, from_lightgbm, from_sklearn, from_xgboost
+from . import engine, from_lightgbm, from_sklearn, from_xgboost, layouts
 from . import ir as I
 from .selftest import BuildError, compile_only, compile_run, gen_selftest, pin, run_exe, write_testvec
 
 DEFAULT_CFLAGS, DEFAULT_CC, DEFAULT_CXX = "-O2", "gcc", "g++"
 FRONT_ENDS = {"xgboost": from_xgboost, "lightgbm": from_lightgbm, "sklearn": from_sklearn}
 _OPTS = {"xgboost": ("rounds", "missing"), "lightgbm": ("rounds", "early_stop"), "sklearn": (), "ir": ()}
-LAYOUTS = ("auto",) + engine.LAYOUTS
+LAYOUTS = ("auto", *layouts.LAYOUTS)
 LANGS = {"cxx": "C++11", "c": "C99"}
 UNFUSED = "IR reference interpreter, within FMA rounding of the original"
 AUTO_CHAINS = (10, 12, 20)                                   # chain counts timed when chains="auto"
@@ -339,7 +339,7 @@ def describe(s):
         **({"model_format": meta["model_format"]} if "model_format" in meta else {}),
         model=meta.get("objective") or meta.get("estimator") or "",
         trees=sum(len(x["trees"]) for x in subs), sub_models=len(subs) - 1,
-        depth=max([0] + [engine.tree_depth(t) for x in subs for t in x["trees"]]),
+        depth=max([0] + [I.tree_depth(t) for x in subs for t in x["trees"]]),
         inputs=len(m["inputs"]), n_margin=m["n_out"], n_out=I.out_len(m), dtype="%s/%s" % (m["dtype"]["input"], m["dtype"]["acc"]),
         transform=(m.get("transform") or {}).get("name", "none"), reduce=m["reduce"],
         rounds="%s/%s" % (meta["rounds"], meta["total_rounds"]) if "rounds" in meta else None)
@@ -360,7 +360,7 @@ def _check_args(name, api, layout, chains, ulp, core):
         raise BuildError("name (default: header file name) must be a C identifier: %r" % name)
     if int(ulp) != ulp or ulp < 0:
         raise BuildError("ulp must be an integer >= 0: %r" % ulp)
-    if api is not None and api not in engine.C_TYPE:
+    if api is not None and api not in I.DT:
         raise BuildError("api must be f32 or f64: %r" % api)
     if layout not in LAYOUTS:
         raise BuildError("layout must be one of %s: %r" % (", ".join(LAYOUTS), layout))

@@ -407,14 +407,15 @@ def unused(src):
     ok("source: pyflakes (unused imports/variables, undefined names)", n == 0, out.getvalue()[:600].replace("\n", " | "))
 
 
-# Package modules each module may import. Front ends output IR only (no engine/build import); engine takes IR only (no front-end import).
-# sklearn front end calls the XGBoost/LightGBM front ends to read models used as GB init.
-IMPORTS = {"ir": set(), "ubjson": set(), "engine": {"ir"}, "from_xgboost": {"ir", "ubjson"}, "from_lightgbm": {"ir"},
-           "from_sklearn": {"ir", "from_xgboost", "from_lightgbm"}, "selftest": {"ir", "engine"}, "build": None, "__main__": {"build"}, "__init__": {"build", "ir"}}
+# Package modules each module may import. Front ends output IR only (no back-end import); the back end (ctext, layouts, engine) takes IR only
+# (no front-end import). The sklearn front end calls the XGBoost/LightGBM front ends to read models used as GB init.
+IMPORTS = {"ir": set(), "ubjson": set(), "ctext": {"ir"}, "layouts": {"ir", "ctext"}, "engine": {"ir", "ctext", "layouts"},
+           "from_xgboost": {"ir", "ubjson"}, "from_lightgbm": {"ir"}, "from_sklearn": {"ir", "from_xgboost", "from_lightgbm"},
+           "selftest": {"ir", "ctext"}, "build": None, "__main__": {"build"}, "__init__": {"build", "ir"}}
 
 
 def structure(src):
-    """Import rules (IMPORTS; engine/IR import only the standard library and numpy); engine output independent of IR meta."""
+    """Import rules (IMPORTS; back end, IR and ubjson import only the standard library and numpy); engine output independent of IR meta."""
     bad = []
     for mod, (_, t) in src.items():
         pkg, ext = set(), set()
@@ -429,7 +430,7 @@ def structure(src):
             bad.append("%s: module missing from IMPORTS" % mod)
         elif IMPORTS[mod] is not None and not pkg <= IMPORTS[mod]:
             bad.append("%s -> %s" % (mod, sorted(pkg - IMPORTS[mod])))
-        if mod in ("ir", "engine", "ubjson") and not ext <= set(sys.stdlib_module_names) | {"numpy"}:
+        if mod in ("ir", "ctext", "layouts", "engine", "ubjson") and not ext <= set(sys.stdlib_module_names) | {"numpy"}:
             bad.append("%s -> %s" % (mod, sorted(ext - set(sys.stdlib_module_names) - {"numpy"})))
     ok("structure: import rules (front ends -> IR <- engine)", not bad, "; ".join(bad))
     rng = np.random.default_rng(6)
