@@ -3,8 +3,8 @@
 (tree2c.ir.predict).
 
 Random models mixing all IR features, on inputs mixing thresholds, NaN, +-inf and category edge values: margin and output of C and the
-interpreter are bit-identical (NaN equals NaN). Then fixed cases for branches random models miss (LC int32, FE uint16, cbt depth 12, 0 trees,
-comment escaping) and the API contract (rejected arguments, layout rule).
+interpreter are bit-identical (NaN equals NaN). Then fixed cases for branches random models miss (fixed_cases) and the API contract
+(rejected arguments, layout rule).
 Run: python -m tree2c.tests.test_engine [--fuzz 400] [--seed 1]   (from the repository root); last line ALL PASS
 """
 import argparse
@@ -33,7 +33,7 @@ RUN = os.environ.get("TREE2C_TEST_RUN", "").split()
 # Default 0: same machine and same libm, all bit-identical.
 LIBM_ULP = int(os.environ.get("TREE2C_TEST_LIBM_ULP", "0"))
 ROWS = 300                                     # input rows per model
-NP = {"f32": np.float32, "f64": np.float64}
+NP = I.DT
 U = {"f32": np.uint32, "f64": np.uint64}
 SINT = {"f32": np.int32, "f64": np.int64}
 
@@ -395,7 +395,12 @@ def fixed_cases(rng):
     out.append(("cbt depth 12", out[0][1], "f64", {"layout": "cbt", "chains": 3}, "cbt depth 12, 3 chains"))
     wide = model("f64", "f64", 140, trees(6, 140, 5, "f64"))                         # 140 slots -> FE uint16
     out += [("FE uint16 cbt", wide, "f64", {"layout": "cbt", "chains": 4}, "uint16_t fe["),
-            ("FE uint16 flat", wide, "f32", {"layout": "flat", "chains": 4}, "static const uint16_t {P}_FE[")]
+            ("FE uint16 flat", wide, "f32", {"layout": "flat", "chains": 4}, "static const uint16_t {P}_FE["),
+            ("packed, 9-bit slot field", model("f64", "f64", 140, trees(5, 140, 8, "f64", True)), "f32", {"layout": "packed", "chains": 4}, "(n >> 8) & 511u")]
+    many = trees(3, 1, 8, "f64", True)
+    for i, t in enumerate(many):                                                     # 765 different boundaries in one slot -> 3 tables
+        t["test"] = [(255 * i + j - 382) / 128 for j in range(255)]
+    out.append(("packed, 765 boundaries in a slot", model("f64", "f64", 1, many), "f64", {"layout": "packed", "chains": 2}, "static const uint8_t {P}_TN[3]"))
     sub = model("f64", "f64", 2, trees(2, 2, 3, "f64"))
     out += [("0 trees", model("f32", "f32", 2, []), "f64", {}, "{P}_NTREES 0"),
             ("0 trees, early stopping", model("f64", "f64", 2, [], n=3, early_stop={"period": 1, "gap": 1.0}), "f64", {}, "{P}_NTREES 0"),
@@ -418,6 +423,8 @@ def api_checks(rng):
     full = dict(zero, trees=[dict(rand_tree(rng, 2, D, 0.0, lambda: 0.5, True), out=0, test=[0.5] * (2 ** D - 1))])
     chain = dict(zero, trees=[{"slot": [0] * D, "test": [0.5] * D, "miss_left": [1] * D, "left": [-1 - j for j in range(D)],
                                "right": list(range(1, D)) + [-1 - D], "leaf": [0.5] * (D + 1), "out": 0}])      # one node per level: cbt pads it to 4095 nodes
+    cat, big = [dict(zero, trees=[{"slot": [0], "test": [[1, c]], "miss_left": [0], "left": [-1], "right": [-2], "leaf": [1.0, 2.0], "out": 0}] * 4)
+                for c in (70000, engine.PACKED_SET_BYTES)]
     for kw in ({"layout": "CBT"}, {"model_id": 'a"b'}, {"model_id": "a\\b"}, {"model_id": "a\nb"}, {"model_id": "a??/"}, {"model_id": "a b"}):
         try:
             engine.gen_header(full, "m", **kw)
@@ -425,7 +432,9 @@ def api_checks(rng):
         except ValueError:
             pass
     for name, m, layout, want in (("full tree", full, "auto", "cbt"), ("one node per level", chain, "auto", "flat"), ("one node per level", chain, "cbt", "cbt"),
-                                  ("0 trees", zero, "auto", "flat"), ("0 trees", zero, "cbt", "ValueError")):
+                                  ("one node per level x 4", dict(chain, trees=chain["trees"] * 4), "auto", "packed"),
+                                  ("category 70000", cat, "auto", "flat"), ("category 70000", cat, "packed", "packed"), ("category 2^22", big, "packed", "ValueError"),
+                                  ("0 trees", zero, "auto", "flat"), ("0 trees", zero, "cbt", "ValueError"), ("0 trees", zero, "packed", "ValueError")):
         try:
             got = engine.pick_layout(m, layout)
         except ValueError:
@@ -445,7 +454,7 @@ def fuzz(args):
     rng = np.random.default_rng(args.seed)
     t0 = time.time()
     bad = 0
-    stats = {"models": 0, "rows": 0, "cbt": 0, "sub-models": 0, "categorical": 0, "encode": 0, "linear leaves": 0, "early stopping": 0, "mean": 0}
+    stats = {"models": 0, "rows": 0, "cbt": 0, "packed": 0, "sub-models": 0, "categorical": 0, "encode": 0, "linear leaves": 0, "early stopping": 0, "mean": 0}
     B = 20
     for start in range(0, args.fuzz, B):
         batch = []
@@ -453,10 +462,15 @@ def fuzz(args):
             m = rand_model(rng)
             api = ["f32", "f64"][int(rng.integers(2))]
             X = rand_rows(rng, m, ROWS)
-            kw = {"layout": ["auto", "auto", "flat"][int(rng.integers(3))], "chains": int(rng.integers(1, 17))}
+            kw = {"layout": ["auto", "flat", "packed", "packed"][int(rng.integers(4))], "chains": int(rng.integers(1, 17))}
+            try:
+                engine.pick_layout(m, kw["layout"])
+            except ValueError:                             # packed unusable for this model
+                kw["layout"] = "flat"
             X, h = prepare(m, X, api, kw, "m%d" % len(batch))
             batch.append((str(k), m, X, api, kw, h))
             stats["cbt"] += "Layout: cbt" in h
+            stats["packed"] += "Layout: packed" in h
             stats["models"] += 1
             stats["rows"] += len(X)
             stats["sub-models"] += isinstance(m["base"], dict)

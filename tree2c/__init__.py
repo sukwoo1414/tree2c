@@ -12,4 +12,4 @@ from .ir import IRError, Unsupported
 
 __all__ = ["build", "check", "export", "BuildError", "IRError", "Unsupported"]
 
-__version__ = "1.0.0"
+__version__ = "1.1.0"

@@ -44,8 +44,8 @@ Code layout and timing ([DESIGN.md](DESIGN.md) §3, §4):
 
 | Option | Meaning |
 |---|---|
-| `--layout auto\|cbt\|flat` | layout. `auto`: by data size |
-| `--chains auto\|N` | number of trees walked together. `auto`: time 6, 10, 16 on the build machine |
+| `--layout auto\|cbt\|packed\|flat` | layout. `auto`: by data size and tree count |
+| `--chains auto\|N` | number of trees walked together. `auto`: time 10, 12, 20 on the build machine |
 | `--cflags`, `--cc`, `--cxx` | compilers and flags for verification and timing (default `-O2`, `gcc`, `g++`). Compiler commands may hold arguments (`--cc "gcc -m32"`) |
 | `--core N` | pin timing runs to CPU core N (`taskset`, Linux only) |
 | `--work DIR` | work directory for candidate headers and executables, kept after the run. Default: a temporary directory, removed on success, kept on failure |
@@ -139,7 +139,8 @@ Input:
 Compilation:
 - C99 or later, or C++11 or later. Link with `-lm` (C on glibc) when the model has an output transform (sigmoid, softmax, exp, ...).
 - The header holds static data: include it in one translation unit per program to avoid duplicate tables.
-- Stateless, thread-safe, no allocation.
+- Thread-safe: only constant static data and local variables, no allocation. Threads can call the functions at the same time.
+- C11, C++11 or later: the node array of the `packed` layout is aligned to cache lines (a few percent faster when the caches are cold). C99 works without it.
 - `-ffast-math` and `-Ofast` stop compilation with `#error` (they change NaN handling and summation order). Define `TREE2C_ALLOW_FAST_MATH` to compile anyway; results are then not guaranteed to match.
 - Compilers that do not evaluate float and double in their own precision (`FLT_EVAL_METHOD` ≠ 0, x87) stop with `#error`. On 32-bit x86 use `-msse2 -mfpmath=sse`.
 - FMA contraction (`-ffp-contract=fast`, the GCC default without an ISO `-std=`) does not change results.

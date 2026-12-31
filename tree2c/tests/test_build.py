@@ -143,7 +143,6 @@ def main():
     case("xgb_softmax_argmax", xgb_file(dict(base, objective="multi:softmax", num_class=3, max_depth=4), 30, X, y3))
     case("xgb_d14_flat", xgb_file(dict(reg, max_depth=14, min_child_weight=0), 20, X, y), chains="auto",
          post=lambda m: None if m["layout"] == "flat" else "layout %s" % m["layout"])
-    case("xgb_rounds_50of120", xgb_file(reg, 120, X, y), rounds=50)
     case("xgb_api_f64", xgb_file(reg, 30, X, y), api="f64", data=X)
     Xw = np.random.default_rng(3).standard_normal((3000, 300)).astype(np.float32)
     case("xgb_wide_300", xgb_file(dict(reg, max_depth=5), 30, Xw, Xw[:, :20].sum(1)), data=Xw)

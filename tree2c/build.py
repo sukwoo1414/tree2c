@@ -22,10 +22,10 @@ from .selftest import BuildError, compile_only, compile_run, gen_selftest, pin, 
 DEFAULT_CFLAGS, DEFAULT_CC, DEFAULT_CXX = "-O2", "gcc", "g++"
 FRONT_ENDS = {"xgboost": from_xgboost, "lightgbm": from_lightgbm, "sklearn": from_sklearn}
 _OPTS = {"xgboost": ("rounds", "missing"), "lightgbm": ("rounds", "early_stop"), "sklearn": (), "ir": ()}
-LAYOUTS = ("auto", "cbt", "flat")
+LAYOUTS = ("auto",) + engine.LAYOUTS
 LANGS = {"cxx": "C++11", "c": "C99"}
 UNFUSED = "IR reference interpreter, within FMA rounding of the original"
-AUTO_CHAINS = (6, 10, 16)                                     # chain counts timed when chains="auto"
+AUTO_CHAINS = (10, 12, 20)                                   # chain counts timed when chains="auto"
 
 
 def log(msg):

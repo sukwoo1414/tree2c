@@ -12,7 +12,7 @@ original model → front end → IR → engine → candidate headers → build (
 | `tree2c/from_lightgbm.py` | LightGBM text model, Booster, wrappers → IR; LightGBM expected values |
 | `tree2c/from_sklearn.py` | scikit-learn estimators → IR; scikit-learn expected values |
 | `tree2c/ir.py` | IR read/write (tree2c JSON), validation, reference interpreter (`predict`), synthetic boundary rows (`test_rows`) |
-| `tree2c/engine.py` | IR → C header (`cbt`, `flat` layouts) |
+| `tree2c/engine.py` | IR → C header (`cbt`, `packed`, `flat` layouts) |
 | `tree2c/build.py` | build, check, export: model loading, test rows, expected values, candidate selection, output files |
 | `tree2c/selftest.py` | self-test: C source, test vector, compile and run |
 | `tree2c/__main__.py` | command line |
@@ -33,18 +33,30 @@ One header per model. Each function call runs three steps.
 2. Trees: one fixed loop over constant arrays per layout (§3). Tree nodes are array data.
 3. Sum of leaf values in tree order, then the output transform.
 
+- `packed` replaces the slot values by their ranks (§3).
 - Every numeric comparison is written as "right if x ≥ b". b is computed from the original operator, threshold and comparison type and gives the same result as the original comparison for every finite x.
-- Categorical nodes: slot value NaN → missing direction; otherwise integer category by the model's rule, then a set test. Sets are bitsets; sparse sets are sorted lists (binary search).
-- The amount of code depends on the layout and the chain count, not on the tree count. More trees make the arrays larger.
+- Categorical nodes: slot value NaN → missing direction; otherwise integer category by the model's rule, then a set test. `flat`: sets are bitsets; sparse sets are sorted lists (binary search). `packed`: one table lookup per categorical slot and call.
+- The amount of code depends on the layout, the chain count and (`cbt`) the depth, not on the tree count. More trees make the arrays larger.
 - Sub-models (scikit-learn GB init with a model) get their own arrays and code, with the same chain count as the outer model.
 
 ## 3. Layouts
 
 `cbt` (complete binary tree):
 - Each tree padded to a complete binary tree of depth D. Padding nodes have threshold +inf on a constant-zero slot and always go left.
-- Branch-free walk: `j = 2j + 1 + (x >= threshold)`, D steps.
+- Branch-free walk: `j = 2j + 1 + (x >= threshold)`, D steps from j = 0. The step is a macro with one form for clang and one for other compilers (same value): each compiler gets the form it compiles to fewer instructions.
 - Per tree one block: boundaries `2^D − 1`, slots `2^D − 1`, leaves `2^D` (× outputs).
 - Usable when: the model has trees, no categorical nodes, no linear leaves, no mix of scalar and vector leaves, depth ≤ 12.
+
+`packed` (32-bit nodes): numeric comparisons on ranks instead of values.
+- Threshold tables: the different boundaries of a slot in ascending order, up to 255 per table. A slot with more boundaries gets several tables.
+- Once per call, each table gives the rank of the slot value: the number of boundaries ≤ x (0 to 255, one byte). `x >= b[q]` ⇔ `rank > q`. Missing values: rank 0 in the left copy, all boundaries in the right copy.
+- Table search: the ends of the blocks of 16 (at most 15, padded to a multiple of 4), then the 16 values of one block; no data-dependent branch. The fixed counts let `gcc -O2` use SIMD. Padding is +inf; the count is limited to the table length.
+- Categorical slots: a table with one row per category (plus one for other values and one for missing) and one byte per category set (1 = right). A call copies one row next to the ranks; such a node has q = 0.
+- Node word: distance to the left child, rank index, q (8 bits). Siblings adjacent, trees breadth-first. Step: `i += distance + (rank[index] > q)`.
+- Leaf: distance 0 and q = 255, so a tree at a leaf stays there. Leaves are numbered in node order over all trees. The index field holds the low 8 bits of the leaf number; a table with the number of leaves before each block of 256 nodes gives the rest.
+- Cache lines: a tree starts on a multiple of 16 nodes (64 bytes) when the padding is at most 1/8 of the tree. The node array is aligned to 64 bytes with `alignas` (C++11) or `_Alignas` (C11); in C99 the compiler default applies.
+- G trees walked together: two steps, then two steps per exit test until all trees are at a leaf; leaf values added in tree order afterwards.
+- Usable when: the model has splits, no mix of scalar and vector leaves, category tables of at most 4 MB, and every tree fits the distance field (24 bits shared with the rank index).
 
 `flat` (compact): accepts every IR.
 - Per tree a node array, siblings adjacent (left = child index, right = child index + 1). No padding.
@@ -52,14 +64,18 @@ One header per model. Each function call runs three steps.
 - Child indices are int16 when all fit, else int32.
 - G trees walked together until all reach a leaf; leaf values added in tree order afterwards.
 
-Layout choice (`--layout auto`, also for sub-models): `cbt` when usable and its data is at most 4 × the `flat` data of the same model, else `flat`.
-- The ratio measures padding: low for full trees, high for unbalanced trees. Measurements: [BENCHMARK.md](BENCHMARK.md) §3.
+Layout choice (`--layout auto`, also for sub-models), first match:
+1. `cbt` when usable and its data is at most 4 × the `flat` data of the same model. The ratio measures padding: low for full trees, high for unbalanced trees.
+2. `packed` when usable, the model has at least 1.5 trees per threshold table, and its data is at most 4 × the `flat` data. The tables are searched once per call, whatever the number of trees.
+3. `flat`.
 
-Chains (both layouts): G trees are walked together as G independent dependency chains, so the CPU overlaps their loads and comparisons. The trees are processed in blocks of G; a last block with fewer trees gets its own code.
+Measurements: [BENCHMARK.md](BENCHMARK.md) §3.
+
+Chains (all layouts): G trees are walked together as G independent dependency chains, so the CPU overlaps their loads and comparisons. The trees are processed in blocks of G; a last block with fewer trees gets its own code.
 
 ## 4. Candidate selection
 
-- Candidates: the layout of §3 with 6, 10 and 16 chains (at most the tree count).
+- Candidates: the layout of §3 with 10, 12 and 20 chains (at most the tree count).
 - Each candidate header is compiled with the build compiler and flags (default `g++ -O2`), verified ([USAGE.md](USAGE.md) §5) and timed.
 - Timing in the self-test program, on the timing rows (real rows given with `--data`; otherwise all test rows):
   - `hot`: back-to-back calls over up to 2000 timing rows (evenly spaced), mean per row, best of 5 passes.

@@ -30,7 +30,7 @@ def main(argv=None):
     b.add_argument("--feature-names", help="expected input names and order: comma list, @file (one per line / JSON list / {\"cols\": [...]}), @file.json#key. Must match the model's names if it has them")
     _opts(b)
     b.add_argument("--api", choices=["f32", "f64"], help="input type the function takes (default = model input type: XGBoost, sklearn tree/forest/GB f32; sklearn HGB, LightGBM f64)")
-    b.add_argument("--layout", default="auto", choices=LAYOUTS, help="code layout (auto = by data size)")
+    b.add_argument("--layout", default="auto", choices=LAYOUTS, help="code layout (auto = by data size and tree count)")
     b.add_argument("--chains", default="auto", help="chain count = trees traversed together (auto = time %s and choose)" % ", ".join(map(str, AUTO_CHAINS)))
     b.add_argument("--cflags", default=DEFAULT_CFLAGS)
     b.add_argument("--cc", default=DEFAULT_CC, help="C compiler command (may hold arguments, e.g. \"gcc -m32\")")

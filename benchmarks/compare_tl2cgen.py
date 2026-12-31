@@ -1,7 +1,7 @@
 """Compare tree2c with tl2cgen on synthetic models.
 
 Metrics per model and tool:
-- source size and compile time (gcc -std=c99 -O2, model sources only, one file at a time)
+- source size and compile time (gcc -std=c11 -O2, model sources only, one file at a time)
 - object size, split into machine code (.text sections) and data (.rodata, .data, .bss sections)
 - single-row latency: back-to-back calls, and one call after reading/writing 64 MB (cache flushed)
 - rows whose prediction differs from the original library (bit comparison) and the largest difference in ulp
@@ -30,14 +30,13 @@ sys.path.insert(0, ROOT)
 import tree2c  # noqa: E402
 from tree2c.tests.test_engine import bits_ne, ulps  # noqa: E402
 
-CFLAGS = ["-std=c99", "-O2"]
+CFLAGS = ["-std=c11", "-O2"]
 N_TEST = 2000                     # rows compared and timed
 N_TRAIN = 20000
 TL2CGEN_PARAMS = {"parallel_comp": 8}
 COMPILE_LIMIT = 1800              # seconds per source file
 SCALE_TREES = (10, 100, 1000, 3000)
-CT = {"f32": "float", "f64": "double"}
-NP = {"f32": np.float32, "f64": np.float64}
+CT, NP = tree2c.engine.C_TYPE, tree2c.ir.DT
 
 BENCH_C = r"""/* Reads rows.bin, writes out.bin, prints "<back-to-back ns> <after-flush ns>". T, A, NF, NOUT from -D. */
 #define _POSIX_C_SOURCE 199309L

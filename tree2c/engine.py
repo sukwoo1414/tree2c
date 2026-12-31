@@ -7,7 +7,7 @@ API (stateless, thread-safe, no allocation). T = input type of the functions (ap
 margin is the value before mean and output transform (raw output of the original), bit-identical to ir.predict
 (with a sub-model base, its libm link functions apply: docs/IR.md section 1).
 
-Generated code and layouts (cbt, flat): docs/DESIGN.md sections 2 and 3.
+Generated code and layouts (cbt, packed, flat): docs/DESIGN.md sections 2 and 3.
 """
 import math
 import re
@@ -20,7 +20,10 @@ C_TYPE = {"f32": "float", "f64": "double"}
 SIZE = {"f32": 4, "f64": 8}
 FMAX = {t: float(np.finfo(T).max) for t, T in I.DT.items()}
 MAX_DEPTH_CBT = 12
-CBT_FLAT_RATIO = 4                                    # layout auto: cbt up to this multiple of the flat data size
+FLAT_RATIO = 4                                        # layout auto: cbt and packed up to this multiple of the flat data size
+PACKED_TREES = 1.5                                    # layout auto: packed from this many trees per threshold table (the tables are searched once per call)
+PACKED_SET_BYTES = 1 << 22                            # packed: limit of the category table size
+LAYOUTS = ("cbt", "packed", "flat")
 FORMAT_VERSION = 2                                    # header format version (<NAME>_TREE2C_FORMAT)
 LIBM_TRANSFORMS = {"sigmoid", "exp", "expm1", "softmax", "softplus", "isolation", "cum_softplus"}   # output transforms that call libm
 WIDTH = 100                                           # target line length of generated C (C99 guarantees logical lines of 4095 characters)
@@ -37,6 +40,11 @@ def lit(v, t):
     s = str(np.float32(v)) if t == "f32" else repr(v)
     s = s if any(c in s for c in ".e") else s + ".0"
     return s + "f" if t == "f32" else s
+
+
+def _f64(v):
+    """v as a C double literal."""
+    return lit(v, "f64")
 
 
 def _wrap(items, indent="  "):
@@ -149,7 +157,7 @@ class _Gen:
         self.RND = root.upper() + "_ROUNDED"                 # qualifier that rounds a product separately so it is not fused into an FMA (defined at the header top)
         self.in_t, self.acc_t = m["dtype"]["input"], m["dtype"]["acc"]   # in_t is also the comparison type (input after step 1)
         self.IN, self.A = C_TYPE[self.in_t], C_TYPE[self.acc_t]
-        self.ns, self.ni, self.n, self.nt = len(m["slots"]), len(m["inputs"]), m["n_out"], len(m["trees"])
+        self.ns, self.ni, self.n, self.nt = len(m["slots"]), len(m["inputs"]), m["n_out"], len(m["trees"])   # slots, inputs, margins, trees
         self.nout = I.out_len(m)
         trees = m["trees"]
         cats = [x for t in trees for x in t["test"] if isinstance(x, list)]
@@ -160,18 +168,13 @@ class _Gen:
         self.has_vec = any("out" not in t for t in trees)
         self.leaf_in_th = not self.has_vec and not self.has_lin and self.in_t == self.acc_t   # flat: leaf value in TH at the leaf position
         self.D = max([1] + [tree_depth(t) for t in trees])
-        self.slots_in_order = all(s["in"] == i for i, s in enumerate(m["slots"]))   # slot i reads input i
-        self.has_nan_if = any("nan_if" in s for s in m["slots"])
-        op = m["test_op"]
-        self.inf = inf_mode(op, {(x, boundary(op, x, self.in_t)) for t in trees for x in t["test"] if not isinstance(x, list)}, self.in_t)
-        if layout not in ("auto", "cbt", "flat"):
-            raise ValueError("layout must be auto, cbt or flat: %r" % (layout,))
-        why = self.cbt_blocker()
-        if layout == "auto":
-            layout = "flat" if why or self.cbt_bytes() > CBT_FLAT_RATIO * self.flat_bytes() else "cbt"
-        elif layout == "cbt" and why:
-            raise ValueError("cannot use cbt layout: " + why)
-        self.layout, self.G = layout, max(1, min(int(chains), self.nt or 1))
+        self.inf = inf_mode(m["test_op"], {(x, self.bound(x)) for t in trees for x in t["test"] if not isinstance(x, list)}, self.in_t)
+        self.layout = self.choose_layout(layout)
+        # what the slot loop reads: the slots; packed: the slots of the threshold tables, then the categorical slots
+        self.rows = m["slots"] if self.layout != "packed" else [m["slots"][x[0]] for x in self.tables + self.sets]
+        self.slots_in_order = all(s["in"] == i for i, s in enumerate(self.rows))   # row i reads input i
+        self.has_nan_if = any("nan_if" in s for s in self.rows)
+        self.G = max(1, min(int(chains), self.nt))
         self.es = m.get("early_stop")                   # if present, all trees have scalar leaves (docs/IR.md section 6.6)
         self.one = self.n == 1 and not self.has_vec     # 1 output, scalar leaves: accumulator in scalar variable s (stays in a register)
         self.need_out = self.has_sca and not self.one   # output index array OUT for scalar leaves (unused with 1 output and scalar leaves: added to s)
@@ -182,6 +185,22 @@ class _Gen:
             self.sub = _Gen(m["base"]["model"], fn + "_b", self.in_t, root, "auto", chains)
             self.sub.libm_after |= m["base"]["link"] != "identity"
 
+    def choose_layout(self, layout):
+        """Layout for the argument "auto" or one of LAYOUTS (rule: docs/DESIGN.md section 3). ValueError if the requested layout is unusable."""
+        if layout != "auto":
+            if layout not in LAYOUTS:
+                raise ValueError("layout must be auto, %s: %r" % (", ".join(LAYOUTS), layout))
+            why = {"cbt": self.cbt_blocker, "packed": self.pack, "flat": lambda: None}[layout]()
+            if why:
+                raise ValueError("cannot use %s layout: %s" % (layout, why))
+            return layout
+        limit = FLAT_RATIO * self.flat_bytes()
+        if not self.cbt_blocker() and self.cbt_bytes() <= limit:
+            return "cbt"
+        if not self.pack() and self.nt >= PACKED_TREES * len(self.tables) and self.packed_bytes() <= limit:
+            return "packed"
+        return "flat"
+
     def cbt_bytes(self):
         """Bytes of cbt data (one struct {th, lv, fe} per tree), alignment padding inside and between structs included."""
         NI, NL = 2 ** self.D - 1, 2 ** self.D
@@ -191,13 +210,23 @@ class _Gen:
         one = up(c * NI, a) + a * NL * w + UINT_SIZE[_uint(2 * self.ns)] * NI   # th, (padding), lv, fe
         return up(one, max(c, a)) * self.nt
 
+    def leaf_bytes(self):
+        """Bytes of LV."""
+        return SIZE[self.acc_t] * sum(len(t["leaf"]) * self.leaf_width(t) for t in self.m["trees"])
+
     def flat_bytes(self):
-        """Bytes of flat node data (TH, LC, FE, ROOT, LV) of a model cbt accepts (no category sets, no linear leaves)."""
+        """Bytes of flat node data (TH, LC, FE, ROOT, LV, category sets), linear leaves not included."""
         ni = sum(len(t["slot"]) for t in self.m["trees"])   # internal nodes
-        nn, nl = 2 * ni + self.nt, ni + self.nt               # nodes, leaves
-        nlv = 0 if self.leaf_in_th else nl * (self.n if self.has_vec else 1)
-        lc = 2 if nn < 32768 and nlv <= 32768 else 4
-        return (SIZE[self.in_t] + lc + UINT_SIZE[_uint(2 * self.ns)]) * nn + 4 * self.nt + SIZE[self.acc_t] * nlv
+        nn, nlv = 2 * ni + self.nt, 0 if self.leaf_in_th else self.leaf_bytes()
+        lc = 2 if nn < 32768 and nlv <= 32768 * SIZE[self.acc_t] else 4
+        sets = [_cat_set(x) for t in self.m["trees"] for x in t["test"] if isinstance(x, list)]
+        cat = 4 * nn + sum(9 + 4 * len(w) for _, w in sets) if sets else 0
+        return (SIZE[self.in_t] + lc + UINT_SIZE[_uint(2 * self.ns)]) * nn + 4 * self.nt + nlv + cat
+
+    def packed_bytes(self):
+        """Bytes of packed node data (N, ROOT, LV, TB, CT), small index tables and linear leaves not included. After pack()."""
+        tb = sum(len(b) // 16 + 1 for _, b in self.tables) * 16 * SIZE[self.in_t]
+        return 4 * len(self.words) + 4 * self.nt + self.leaf_bytes() + tb + self.set_bytes
 
     def cbt_blocker(self):
         """Reason the cbt layout is unusable (None if usable)."""
@@ -213,23 +242,152 @@ class _Gen:
             return "depth %d > %d" % (self.D, MAX_DEPTH_CBT)
         return None
 
-    # -- both layouts: slot (missing-direction copy) and boundary of a numeric node
+    # -- all layouts: boundary, slot (missing-direction copy), array
+    def bound(self, x):
+        """Boundary of threshold x."""
+        return boundary(self.m["test_op"], x, self.in_t)
+
     def node_fe_th(self, t, j):
-        """Numeric node j of tree t -> (FE slot index, boundary). Nodes sending missing right read the second slot copy (ns + slot)."""
-        s, x, ml = t["slot"][j], t["test"][j], t["miss_left"][j]
-        return (s if ml else self.ns + s), boundary(self.m["test_op"], x, self.in_t)
+        """cbt, flat: numeric node j of tree t -> (FE slot index, boundary). Nodes sending missing right read the second slot copy (ns + slot)."""
+        s = t["slot"][j]
+        return (s if t["miss_left"][j] else self.ns + s), self.bound(t["test"][j])
+
+    def arr(self, ty, nm, vals, f=str):
+        """Lines of constant array <P>_<nm> (one element 0 if empty)."""
+        return _array(ty, "%s_%s" % (self.P, nm), [f(v) for v in vals] or ["0"])
+
+    # -- flat and packed: leaves
+    def leaf_width(self, t):
+        """Values per leaf of tree t."""
+        return 1 if "out" in t else self.n
+
+    def leaf_arrays(self, order=None):
+        """OUT, VEC, LV and the linear leaves LIN* (list of C lines). order: leaf numbers per tree in output order (None = IR order).
+        LIN* use LV positions (LINN = -1 for non-linear leaves)."""
+        trees, o = self.m["trees"], []
+        order = order or [range(len(t["leaf"])) for t in trees]
+        if self.need_out:
+            o += self.arr("int32_t", "OUT", [t.get("out", 0) for t in trees])
+        if self.has_sca and self.has_vec:              # marks vector-leaf trees (OUT stays >= 0: avoids negative subscript warnings)
+            o += self.arr("uint8_t", "VEC", [int("out" not in t) for t in trees])
+        lv = [x for t, ls in zip(trees, order) for v in (t["leaf"][k] for k in ls) for x in (v if isinstance(v, list) else [v])]
+        o += self.arr(self.A, "LV", lv, lambda v: lit(v, self.acc_t))
+        if self.has_lin:
+            c, s, n, ins, ws = [], [], [], [], []
+            for t, ls in zip(trees, order):
+                for lin in [t["lin"][k] for k in ls] if "lin" in t else [None] * (len(t["leaf"]) * self.leaf_width(t)):
+                    c0, i0, w0 = lin or (0.0, [], [])
+                    c.append(c0)
+                    s.append(len(ins) if lin else 0)
+                    n.append(len(i0) if lin else -1)
+                    ins += i0
+                    ws += w0
+            o += (self.arr("double", "LINC", c, _f64) + self.arr("int32_t", "LINS", s) + self.arr("int32_t", "LINN", n)
+                  + self.arr("uint32_t", "LINI", ins) + self.arr("double", "LINW", ws, _f64))
+        return o
+
+    # -- packed arrays
+    def pack_tables(self):
+        """Threshold tables and category sets of all trees. Sets
+          tables = [(slot, up to 255 ascending boundaries)], ntop = block ends per table (TT), sets = [(slot, largest category, [(set, missing left)])],
+          set_bytes = size of the category table, n_ranks = length of the rank array r.
+        r holds the ranks (left copies, right copies), then one 0/1 entry per category set.
+        Returns {(slot, boundary or set, missing left): (index in r, q)}; the node goes right if r[index] > q."""
+        num, cat = {}, {}                               # slot -> boundaries; slot -> category sets (dict: in order of first use)
+        for t in self.m["trees"]:
+            for s, x, ml in zip(t["slot"], t["test"], t["miss_left"]):
+                if isinstance(x, list):
+                    cat.setdefault(s, {})[tuple(x), ml] = None
+                else:
+                    num.setdefault(s, set()).add(self.bound(x))
+        self.tables = [(s, b[k:k + 255]) for s in sorted(num) for b in [sorted(num[s])] for k in range(0, len(b), 255)]
+        self.ntop = -(-max([len(b) // 16 for _, b in self.tables] + [0]) // 4) * 4   # multiple of 4: gcc -O2 vectorizes only without a remainder loop
+        self.sets = [(s, max([x[-1] for x, _ in cat[s] if x] + [0]), list(cat[s])) for s in sorted(cat)]
+        self.set_bytes = sum((mx + 3) * len(keys) for _, mx, keys in self.sets)
+        ntab, at = len(self.tables), {}
+        for k, (s, b) in enumerate(self.tables):
+            for q, v in enumerate(b):
+                at[s, v, 1], at[s, v, 0] = (k, q), (ntab + k, q)
+        n = 2 * ntab
+        for s, _, keys in self.sets:
+            at.update({(s, *key): (n + i, 0) for i, key in enumerate(keys)})
+            n += len(keys)
+        self.n_ranks = max(n, 256)                      # a leaf holds the low 8 bits of its number in the slot field: also a valid index
+        return at
+
+    def pack(self):
+        """Plans the packed layout: tables (pack_tables), then the nodes. Returns the reason it is unusable (None if usable). Sets
+          slot_bits = width of the slot field, words = node words of all trees, roots = first node per tree,
+          leaves = IR leaf numbers per tree in node order, bases = leaves before each block of 256 nodes."""
+        trees = self.m["trees"]
+        if not any(t["slot"] for t in trees):
+            return "no splits"
+        if self.has_sca and self.has_vec:
+            return "mixes scalar-leaf and vector-leaf trees"
+        at = self.pack_tables()
+        if self.set_bytes > PACKED_SET_BYTES:
+            return "category tables above %d bytes" % PACKED_SET_BYTES
+        self.slot_bits = (self.n_ranks - 1).bit_length()
+        self.words, self.roots, self.leaves, self.bases, nl = [], [], [], [], 0   # nl: leaves so far
+        for t in trees:
+            pad = -len(self.words) % 16                 # start the tree on a cache line (64 bytes) if this adds at most 1/8 to it
+            pad = pad if 8 * pad <= 2 * len(t["slot"]) + 1 else 0
+            self.roots.append(len(self.words) + pad)
+            self.leaves.append([])
+            order = [None] * pad + [0 if t["slot"] else -1]   # breadth-first, siblings adjacent (as in flat)
+            for p, j in enumerate(order):               # (also visits items appended to order in the loop)
+                if len(self.words) % 256 == 0:
+                    self.bases.append(nl)
+                if j is None:
+                    self.words.append(255)              # unused
+                    continue
+                if j < 0:
+                    self.words.append((nl & 255) << 8 | 255)
+                    self.leaves[-1].append(-1 - j)
+                    nl += 1
+                    continue
+                x, step = t["test"][j], len(order) - p
+                slot, q = at[t["slot"][j], tuple(x) if isinstance(x, list) else self.bound(x), t["miss_left"][j]]
+                if step >> (24 - self.slot_bits):
+                    return "a tree is too large for 32-bit nodes"
+                self.words.append(step << (8 + self.slot_bits) | slot << 8 | q)
+                order += [t["left"][j], t["right"][j]]
+        return None
+
+    def packed_arrays(self):
+        """Constant arrays of the packed layout (list of C lines): threshold tables, category tables, nodes, leaves."""
+        o, off, tb, top = [], [], [], []
+        for _, b in self.tables:                        # blocks of 16, padded with +inf; top: last of each full block
+            off.append(len(tb))
+            tb += b + [math.inf] * (16 - len(b) % 16)
+            top += b[15::16] + [math.inf] * (self.ntop - len(b) // 16)
+        num = lambda v: lit(v, self.in_t)
+        if self.tables:
+            o += self.arr(self.IN, "TB", tb, num) + self.arr("uint32_t", "TO", off) + self.arr("uint8_t", "TN", [len(b) for _, b in self.tables])
+            if self.ntop:
+                o += self.arr(self.IN, "TT", top, num)
+        if self.sets:
+            ct, co = [], []
+            for _, mx, keys in self.sets:               # one line of 0/1 (1 = right) per category 0..mx, for other values, for missing
+                co.append(len(ct))
+                ks = [(frozenset(x), ml) for x, ml in keys]
+                ct += [int(c not in x) for c in range(mx + 2) for x, _ in ks] + [int(not ml) for _, ml in ks]
+            o += (self.arr("uint8_t", "CT", ct) + self.arr("uint32_t", "CO", co) + self.arr("uint32_t", "CM", [mx + 1 for _, mx, _ in self.sets])
+                  + self.arr("uint32_t", "CN", [len(k) for _, _, k in self.sets]))
+        o += ["%s_ALIGNED" % self.root.upper()]         # applies to N
+        return (o + self.arr("uint32_t", "N", self.words, lambda v: "%du" % v) + self.arr("uint32_t", "ROOT", self.roots)
+                + self.arr("uint32_t", "LB", self.bases) + self.leaf_arrays(self.leaves))
 
     # -- flat arrays
     def flat_arrays(self):
         """Constant arrays of the flat layout (list of C lines): nodes, leaves, linear leaves and category sets of all trees, concatenated."""
-        m, P = self.m, self.P
-        th, lc, fe, kd, roots, outs, lv = [], [], [], [], [], [], []
-        lin_c, lin_s, lin_n, lin_i, lin_w = [], [], [], [], []
+        m = self.m
+        th, lc, fe, kd, roots = [], [], [], [], []
         cat_off, cat_n, cat_ml, cat_w = [], [], [], []   # category set k: bitset (CN = word count >= 0) or sorted list (CN = -length) in CW[CO[k]...]
+        first = 0                                     # position in LV of the first leaf of the tree
         for t in m["trees"]:
             base = len(th)
             roots.append(base)
-            outs.append(t.get("out", 0))
             order = [0 if t["slot"] else -1]          # renumber breadth-first: siblings adjacent. internal node j (>=0), leaf ~l (<0)
             for j in order:                           # (also visits items appended to order in the loop)
                 if j >= 0:
@@ -244,21 +402,8 @@ class _Gen:
                     li = -1 - j
                     if self.leaf_in_th:               # leaf: TH = leaf value, LC = -1 (no LV: one read less at the leaf)
                         th[p], lc[p] = t["leaf"][li], -1
-                        continue
-                    v = t["leaf"][li]                 # leaf: LC = -1 - (position in LV)
-                    off = len(lv)
-                    lv += list(v) if isinstance(v, list) else [v]
-                    lc[p] = -1 - off
-                    if self.has_lin:                  # LIN* use LV positions (LINN = -1 for non-linear leaves)
-                        k = len(lv) - len(lin_c)
-                        lin_c += [0.0] * k
-                        lin_s += [0] * k
-                        lin_n += [-1] * k
-                        if "lin" in t:
-                            c, ins, ws = t["lin"][li]
-                            lin_c[off], lin_s[off], lin_n[off] = c, len(lin_i), len(ins)
-                            lin_i += ins
-                            lin_w += ws
+                    else:                             # leaf: LC = -1 - (position in LV)
+                        lc[p] = -1 - (first + li * self.leaf_width(t))
                     continue
                 lc[p] = pos[t["left"][j]]
                 x = t["test"][j]
@@ -272,32 +417,17 @@ class _Gen:
                     fe[p] = t["slot"][j]
                 else:
                     fe[p], th[p] = self.node_fe_th(t, j)
-        o = []
-
-        def arr(ty, nm, vals, f=str):
-            o.extend(_array(ty, "%s_%s" % (P, nm), [f(v) for v in vals] or ["0"]))
-        arr(self.IN, "TH", th, lambda v: lit(v, self.in_t))
-        arr("int16_t" if -32768 <= min(lc + [0]) and max(lc + [0]) < 32768 else "int32_t", "LC", lc)
-        arr(_uint(2 * self.ns), "FE", fe)
-        arr("int32_t", "ROOT", roots)
-        if self.need_out:
-            arr("int32_t", "OUT", outs)
-        if self.has_sca and self.has_vec:              # marks vector-leaf trees (OUT stays >= 0: avoids negative subscript warnings)
-            arr("uint8_t", "VEC", [int("out" not in t) for t in m["trees"]])
-        if not self.leaf_in_th:
-            arr(self.A, "LV", lv, lambda v: lit(v, self.acc_t))
+            first += len(t["leaf"]) * self.leaf_width(t)
+        o = self.arr(self.IN, "TH", th, lambda v: lit(v, self.in_t))
+        o += self.arr("int16_t" if -32768 <= min(lc + [0]) and max(lc + [0]) < 32768 else "int32_t", "LC", lc)
+        o += self.arr(_uint(2 * self.ns), "FE", fe) + self.arr("int32_t", "ROOT", roots)
         if self.has_cat:
-            arr("int32_t", "KD", kd)
-            arr("uint32_t", "CO", cat_off)
-            arr("int32_t", "CN", cat_n)
-            arr("uint8_t", "CML", cat_ml)
-            arr("uint32_t", "CW", cat_w)
-        if self.has_lin:
-            arr("double", "LINC", lin_c, lambda v: lit(v, "f64"))
-            arr("int32_t", "LINS", lin_s)
-            arr("int32_t", "LINN", lin_n)
-            arr("uint32_t", "LINI", lin_i)
-            arr("double", "LINW", lin_w, lambda v: lit(v, "f64"))
+            o += (self.arr("int32_t", "KD", kd) + self.arr("uint32_t", "CO", cat_off) + self.arr("int32_t", "CN", cat_n)
+                  + self.arr("uint8_t", "CML", cat_ml) + self.arr("uint32_t", "CW", cat_w))
+        if not self.leaf_in_th:
+            o += self.leaf_arrays()
+        elif self.need_out:
+            o += self.arr("int32_t", "OUT", [t["out"] for t in m["trees"]])
         return o
 
     # -- cbt arrays: one block per tree
@@ -328,24 +458,24 @@ class _Gen:
             o += _wrap(_braced([[lit(v, self.in_t) for v in th], [lit(v, self.acc_t) for v in lv], map(str, fe)]))
         o.append("};")
         if self.need_out:
-            o += _array(_uint(self.n), P + "_OUT", [str(t["out"]) for t in m["trees"]])
+            o += self.arr(_uint(self.n), "OUT", [t["out"] for t in m["trees"]])
         return o
 
     def arrays(self):
         """Constant arrays of this model (list of C lines): encode lists, weighted_median weights, slot tables, then tree arrays of the layout."""
-        enc = [lit(v, "f64") for e in self.m.get("encode", ()) for v in e["values"]]
-        ev = _array("double", self.P + "_EV", enc) if enc and (self.nt or self.sub) else []   # encode lists concatenated (only when the input is read)
+        enc = [v for e in self.m.get("encode", ()) for v in e["values"]]
+        ev = self.arr("double", "EV", enc, _f64) if enc and (self.nt or self.sub) else []   # encode lists concatenated (only when the input is read)
         tr = self.m.get("transform") or {}
-        wm = _array("double", self.P + "_WM", [lit(v, "f64") for v in tr["w"]]) if tr.get("name") == "weighted_median" else []
+        wm = self.arr("double", "WM", tr["w"], _f64) if tr.get("name") == "weighted_median" else []
         if not self.nt:                             # no trees: no tree arrays
             return ev + wm
-        sl, st = self.m["slots"], []                # slot tables (step 2 loop): input of each slot, nan_if bounds
+        sl, st = self.rows, []                      # slot tables (step 2 loop): input of each row, nan_if bounds
         if not self.slots_in_order:
-            st += _array(_uint(max(x["in"] for x in sl)), self.P + "_SI", [str(x["in"]) for x in sl])
-        if self.has_nan_if:                         # slot without nan_if: [inf, -inf], holds no value
-            st += _array("double", self.P + "_NL", [lit(x["nan_if"][0] if "nan_if" in x else math.inf, "f64") for x in sl])
-            st += _array("double", self.P + "_NH", [lit(x["nan_if"][1] if "nan_if" in x else -math.inf, "f64") for x in sl])
-        return ev + wm + st + (self.cbt_arrays() if self.layout == "cbt" else self.flat_arrays())
+            st += self.arr(_uint(max(x["in"] for x in sl)), "SI", [x["in"] for x in sl])
+        if self.has_nan_if:                         # row without nan_if: [inf, -inf], holds no value
+            lo, hi = zip(*(x.get("nan_if", (math.inf, -math.inf)) for x in sl))
+            st += self.arr("double", "NL", lo, _f64) + self.arr("double", "NH", hi, _f64)
+        return ev + wm + st + {"cbt": self.cbt_arrays, "packed": self.packed_arrays, "flat": self.flat_arrays}[self.layout]()
 
     # -- functions
     def stop_line(self, k1):
@@ -355,12 +485,12 @@ class _Gen:
         return "if ((%s) %% %d == 0 && %s) goto done;" % (k1, es["period"] * self.n, cond)
 
     def funcs(self):
-        """Functions of this model (list of C lines): category test, early stopping, accumulation, output."""
-        return self.cat_funcs() + self.stop_func() + self.acc_func() + self.post_func()
+        """Functions of this model (list of C lines): category test, leaf number, cbt step, early stopping, accumulation, output."""
+        return self.cat_funcs() + self.leaf_func() + self.step_macro() + self.stop_func() + self.acc_func() + self.post_func()
 
     def cat_funcs(self):
         """flat categorical nodes: v (not NaN) -> category c (cat_int, docs/IR.md section 2 step 3) -> whether c is in set k; whether node i goes right."""
-        if not self.has_cat:
+        if not self.has_cat or self.layout != "flat":
             return []
         P, fn, IN = self.P, self.fn, self.IN
         ci = self.m.get("cat_int")
@@ -387,6 +517,27 @@ class _Gen:
                     "  if (v != v) return !%s_CML[k];" % P,
                     "  return !%s_cat_left((uint32_t)k, v);" % fn,
                     "}"]
+
+    def leaf_func(self):
+        """packed: node i (a leaf) -> leaf number. LB = leaves before each block of 256 nodes; at most 255 more precede i in its block."""
+        if self.layout != "packed":
+            return []
+        P = self.P
+        return ["static inline int32_t %s_leaf(uint32_t i) {   /* number of leaf node i */" % self.fn,
+                "  const uint32_t b = %s_LB[i >> 8];" % P,
+                "  return (int32_t)(b + (uint8_t)((%s_N[i] >> 8) - b));" % P,
+                "}"]
+
+    def step_macro(self):
+        """cbt: node j of tree t -> child, 2j + 1 (left) or 2j + 2 (right if value >= boundary). Same value in both forms."""
+        if self.layout != "cbt":
+            return []
+        return ["/* one level down, in the form each compiler turns into the shorter branch-free code */",
+                "#if defined(__clang__)",
+                "#define %s_STEP(j, t) j = 2u * j + 2u - (unsigned)!(xx[t->fe[j]] >= t->th[j])" % self.P,
+                "#else",
+                "#define %s_STEP(j, t) j = 2u * j + 1u + (xx[t->fe[j]] >= t->th[j])" % self.P,
+                "#endif"]
 
     def stop_func(self):
         """Early stopping condition (n_out > 1): difference of the top two acc values > gap."""
@@ -426,7 +577,7 @@ class _Gen:
                 off += k
         # 2. slots (only with trees)
         if self.nt:
-            o += self.slots()
+            o += self.ranks() if self.layout == "packed" else self.slots()
         # 5. accumulator start: base. Sub-model values pass through <ROOT>_ROUNDED (volatile on targets with FMA), so products of the
         #    inlined sub-model (signed_square etc.) are not fused with the outer addition (-ffp-contract=fast fuses across statements and functions)
         o.append("  %s acc[%d];" % (A, n))
@@ -453,6 +604,66 @@ class _Gen:
                         % (n, A), "}"]
         return o + ["  for (int q = 0; q < %d; q++) margin[q] = acc[q];" % n, "}"]
 
+    def slot_note(self):
+        """Comment on the loop over self.rows."""
+        note = ([] if self.slots_in_order else ["row i reads input SI[i]"]) + (["missing if in [NL[i], NH[i]]"] if self.has_nan_if else [])
+        return "   /* %s */" % "; ".join(note) if note else ""
+
+    def slot_value(self, i="i"):
+        """C lines: value v of row i, isn = missing."""
+        v = "xs[%s]" % i if self.slots_in_order else "xs[%s_SI[%s]]" % (self.P, i)
+        if self.has_nan_if:
+            v = "((double)%s >= %s_NL[%s] && (double)%s <= %s_NH[%s]) ? (%s)NAN : %s" % (v, self.P, i, v, self.P, i, self.IN, v)
+        return ["    const %s v = %s;" % (self.IN, v), "    const int isn = v != v;"]
+
+    def clamped(self):
+        """(C lines, name) of the value to compare: v, or w = v with infinite values mapped to +-MAX if the thresholds of this model need it (inf_mode)."""
+        if "clamp" not in self.inf:
+            return [], "v"
+        mx, w = lit(FMAX[self.in_t], self.in_t), "v"
+        if self.inf[1] == "clamp":
+            w = "(v < -%s ? -%s : %s)" % (mx, mx, w)
+        if self.inf[0] == "clamp":
+            w = "(v > %s ? %s : %s)" % (mx, mx, w)
+        return ["    const %s w = %s;" % (self.IN, w)], "w"
+
+    def ranks(self):
+        """Step 2 for packed: r[k] = number of boundaries of table k that are <= the value (missing: r[k] = 0, r[tables + k] = all), then one 0/1 entry
+        per category set (1 = right). Table search: count in the block ends TT, then in the block of 16 (its last element adds 0 unless the value is
+        +inf: 16 comparisons vectorize without a remainder)."""
+        P, ntab = self.P, len(self.tables)
+        o = ["  uint8_t r[%d] = {0};" % self.n_ranks]
+        if ntab:
+            clamp, w = self.clamped()
+            o += ["  for (int i = 0; i < %d; i++) {%s" % (ntab, self.slot_note())] + self.slot_value() + clamp + ["    const uint32_t m = %s_TN[i];" % P, "    uint32_t h = 0, k = 0;"]
+            if self.ntop:
+                o += ["    const %s *e = %s_TT + i * %d;" % (self.IN, P, self.ntop),
+                      "    for (int j = 0; j < %d; j++) h += (uint32_t)(%s >= e[j]);" % (self.ntop, w),
+                      "    if (h > m / 16u) h = m / 16u;   /* value +inf: padding counted */"]
+            o += ["    const %s *b = %s_TB + %s_TO[i] + 16u * h;" % (self.IN, P, P),
+                  "    for (int j = 0; j < 16; j++) k += (uint32_t)(%s >= b[j]);" % w,
+                  "    k += 16u * h;",
+                  "    if (k > m) k = m;",
+                  "    r[i] = (uint8_t)(isn ? 0u : k); r[%d + i] = (uint8_t)(isn ? m : k);" % ntab,
+                  "  }"]
+        if self.sets:
+            ci = self.m.get("cat_int")
+            val = self.slot_value("%d + i" % ntab if ntab else "i")
+            o += ["  uint8_t *rc = r + %d;" % (2 * ntab),
+                  "  for (int i = 0; i < %d; i++) {   /* line c of the category table: category, or CM[i] = other, CM[i] + 1 = missing */" % len(self.sets)] + val + [
+                  "    uint32_t c = %s_CM[i];" % P,
+                  "    if (isn) c++;",
+                  "    else if (v %s && v < (%s)c) {" % ("> -1" if ci == "trunc" else ">= 0", self.IN)]
+            if ci is None:                              # integers only
+                o += ["      const uint32_t u = (uint32_t)v;", "      if ((%s)u == v) c = u;" % self.IN]
+            else:
+                o.append("      c = (uint32_t)v;")
+            o += ["    }",
+                  "    const uint8_t *s = %s_CT + %s_CO[i] + c * %s_CN[i];" % (P, P, P),
+                  "    for (uint32_t j = 0; j < %s_CN[i]; j++) *rc++ = s[j];" % P,
+                  "  }"]
+        return o
+
     def slots(self):
         """Step 2 slots: two missing copies (xx[s] = left if missing, xx[ns + s] = right if missing), original value sv for categories.
         Always-0 slot xx[2ns] is read by cbt dummy nodes (flat has it only without slots: avoids an empty array)."""
@@ -460,25 +671,9 @@ class _Gen:
         zero = int(self.layout == "cbt" or not ns)
         o = ["  %s xx[%d];" % (IN, 2 * ns + zero)]
         if self.has_cat:
-            o.append("  %s sv[%d];" % (IN, max(ns, 1)))
-        clamp = ""
-        if "clamp" in self.inf:                     # infinite input -> +-MAX (required to match the original at this model's thresholds)
-            mx = lit(FMAX[self.in_t], self.in_t)
-            e = "v"
-            if self.inf[1] == "clamp":
-                e = "(v < -%s ? -%s : %s)" % (mx, mx, e)
-            if self.inf[0] == "clamp":
-                e = "(v > %s ? %s : %s)" % (mx, mx, e)
-            clamp = e
-        w = "w" if clamp else "v"
-        v = "xs[i]" if self.slots_in_order else "xs[%s_SI[i]]" % self.P
-        if self.has_nan_if:
-            v = "((double)%s >= %s_NL[i] && (double)%s <= %s_NH[i]) ? (%s)NAN : %s" % (v, self.P, v, self.P, IN, v)
-        note = ([] if self.slots_in_order else ["slot i reads input SI[i]"]) + (["missing if in [NL[i], NH[i]]"] if self.has_nan_if else [])
-        o += (["  for (int i = 0; i < %d; i++) {%s" % (ns, "   /* %s */" % "; ".join(note) if note else ""),
-               "    const %s v = %s;" % (IN, v),
-               "    const int isn = v != v;"]
-              + (["    const %s w = %s;" % (IN, clamp)] if clamp else [])
+            o.append("  %s sv[%d];" % (IN, ns))
+        clamp, w = self.clamped()
+        o += (["  for (int i = 0; i < %d; i++) {%s" % (ns, self.slot_note())] + self.slot_value() + clamp
               + ["    xx[i] = isn ? -INFINITY : %s; xx[%d + i] = isn ? INFINITY : %s;%s" % (w, ns, w, " sv[i] = v;" if self.has_cat else ""),
                  "  }"])
         return o + (["  xx[%d] = 0;" % (2 * ns)] if zero else [])
@@ -496,7 +691,7 @@ class _Gen:
         """Steps 3-5: trees in blocks of G (G independent chains per block), summed in tree order."""
         if not self.nt:
             return []
-        block, k = (self.cbt_block, "k") if self.layout == "cbt" else (self.flat_block, "t")
+        block, k = {"cbt": (self.cbt_block, "k"), "packed": (self.packed_block, "t"), "flat": (self.flat_block, "t")}[self.layout]
         G, nfull = self.G, self.nt // self.G
         o = ["  %s s = acc[0];" % self.A] if self.one else []
         if nfull:
@@ -511,47 +706,68 @@ class _Gen:
             o.append("  acc[0] = s;")
         return o
 
+    def add_scalar(self, tx, v):
+        """Adds value v (C expression) of tree tx to s or to the output of the tree."""
+        o = "s" if self.one else "acc[%s_OUT[%s]]" % (self.P, tx)
+        return "%s = %s + %s;" % (o, o, v)
+
+    def add_leaf(self, tx, l, scalar=None):
+        """Adds the leaf of tree tx at LV position l (C expressions). scalar: C expression of the value, if not LV[l]."""
+        P, A = self.P, self.A
+        if self.has_lin:
+            sca = ["{",
+                   "  const int32_t l = %s;" % l,
+                   "  %s v = %s_LV[l];" % (A, P),
+                   "  if (%s_LINN[l] >= 0) {" % P,
+                   "    double ls = %s_LINC[l];" % P,
+                   "    const int32_t b0 = %s_LINS[l];" % P,
+                   "    int j = 0;",
+                   "    for (; j < %s_LINN[l]; j++) {" % P,
+                   "      const double xv = (double)xs[%s_LINI[b0 + j]];" % P,
+                   "      if (xv != xv) break;",
+                   "      %s double p = %s_LINW[b0 + j] * xv;   /* rounded product: no FMA contraction */" % (self.RND, P),
+                   "      ls = ls + p;",
+                   "    }",
+                   "    if (j == %s_LINN[l]) v = (%s)ls;" % (P, A),
+                   "  }",
+                   "  " + self.add_scalar(tx, "v"),
+                   "}"]
+        else:
+            sca = [self.add_scalar(tx, scalar or "%s_LV[%s]" % (P, l))]
+        vec = "for (int q = 0; q < %d; q++) acc[q] = acc[q] + %s_LV[%s + q];" % (self.n, P, l)
+        if self.has_sca and self.has_vec:
+            b = ["if (!%s_VEC[%s]) {" % (P, tx)] + ["  " + x for x in sca] + ["} else " + vec]
+        elif self.has_sca:
+            b = sca
+        else:
+            b = [vec]
+        if self.es:
+            b.append(self.stop_line("%s + 1" % tx))
+        return b
+
+    def packed_block(self, g, base):
+        """packed: trees base ... base + g - 1 descend one level at a time in turn. A node word holds, from the top bits: distance to the left child,
+        rank slot, rank; right if r[slot] > rank. A leaf has distance 0 and rank 255 (stays), slot field = low 8 bits of its number (leaf_func)."""
+        P, S = self.P, 8 + self.slot_bits
+        slot = "(uint8_t)(n >> 8)" if self.slot_bits == 8 else "(n >> 8) & %du" % ((1 << self.slot_bits) - 1)   # uint8_t casts: gcc then uses byte instructions
+
+        def level(test):
+            return ["n = %s_N[i%d];%s i%d += (n >> %d) + (uint32_t)((uint8_t)n < r[%s]);" % (P, k, " a &= n;" if test else "", k, S, slot)
+                    for k in range(g)]
+        b = ["uint32_t n, a, %s;" % ", ".join("i%d = %s_ROOT[%s + %d]" % (k, P, base, k) for k in range(g))]
+        b += 2 * level(False) + ["do {"] + ["  " + s for s in level(False) + ["a = 255u;"] + level(True)]
+        b.append("} while ((uint8_t)a != 255u);   /* until every tree is at a leaf */")
+        for k in range(g):
+            b += self.add_leaf("%s + %d" % (base, k), "%s_leaf(i%d)" % (self.fn, k) + (" * %d" % self.n if self.has_vec else ""))
+        return b
+
     def flat_block(self, g, base):
         """flat: trees base ... base + g - 1 descend one level at a time in turn, a tree at a leaf stays there; then leaf values are summed in tree order."""
-        P, fn, A, n, one = self.P, self.fn, self.A, self.n, self.one
+        P, fn = self.P, self.fn
         if self.has_cat:
             right = lambda i: "%s_right(%s, xx, sv)" % (fn, i)
         else:
             right = lambda i: "(xx[%s_FE[%s]] >= %s_TH[%s])" % (P, i, P, i)
-
-        def leaf(tx, c, i):                           # adds the leaf of tree tx (node i, LC value c)
-            l = "(-1 - %s)" % c
-            if self.has_lin:
-                sca = ["{",
-                       "  const int32_t l = %s;" % l,
-                       "  %s v = %s_LV[l];" % (A, P),
-                       "  if (%s_LINN[l] >= 0) {" % P,
-                       "    double ls = %s_LINC[l];" % P,
-                       "    const int32_t b0 = %s_LINS[l];" % P,
-                       "    int j = 0;",
-                       "    for (; j < %s_LINN[l]; j++) {" % P,
-                       "      const double xv = (double)xs[%s_LINI[b0 + j]];" % P,
-                       "      if (xv != xv) break;",
-                       "      %s double p = %s_LINW[b0 + j] * xv;   /* rounded product: no FMA contraction */" % (self.RND, P),
-                       "      ls = ls + p;",
-                       "    }",
-                       "    if (j == %s_LINN[l]) v = (%s)ls;" % (P, A),
-                       "  }",
-                       "  %s" % ("s = s + v;" if one else "acc[%s_OUT[%s]] = acc[%s_OUT[%s]] + v;" % (P, tx, P, tx)),
-                       "}"]
-            else:
-                v = "%s_TH[%s]" % (P, i) if self.leaf_in_th else "%s_LV[%s]" % (P, l)
-                sca = ["s = s + %s;" % v] if one else ["acc[%s_OUT[%s]] = acc[%s_OUT[%s]] + %s;" % (P, tx, P, tx, v)]
-            vec = "for (int q = 0; q < %d; q++) acc[q] = acc[q] + %s_LV[%s + q];" % (n, P, l)
-            if self.has_sca and self.has_vec:
-                b = ["if (!%s_VEC[%s]) {" % (P, tx)] + ["  " + x for x in sca] + ["} else " + vec]
-            elif self.has_sca:
-                b = sca
-            else:
-                b = [vec]
-            if self.es:
-                b.append(self.stop_line("%s + 1" % tx))
-            return b
 
         ii, cc = ["i%d" % k for k in range(g)], ["c%d" % k for k in range(g)]
         b = ["int32_t %s;" % ", ".join("%s = %s_ROOT[%s + %d]" % (ii[k], P, base, k) for k in range(g)),
@@ -562,7 +778,7 @@ class _Gen:
         b += ["  %s = %s < 0 ? %s : %s + %s;" % (ii[k], cc[k], ii[k], cc[k], right(ii[k])) for k in range(g)]
         b.append("}")
         for k in range(g):
-            b += leaf("%s + %d" % (base, k), cc[k], ii[k])
+            b += self.add_leaf("%s + %d" % (base, k), "(-1 - %s)" % cc[k], "%s_TH[%s]" % (P, ii[k]) if self.leaf_in_th else None)
         return b
 
     def cbt_block(self, g, base):
@@ -570,18 +786,15 @@ class _Gen:
         P, n, D = self.P, self.n, self.D
         NI = 2 ** D - 1
         b = ["const %s_TB %s;" % (P, ", ".join("*t%d = %s_M + %s + %d" % (i, P, base, i) for i in range(g))),
-             "unsigned %s;" % ", ".join("j%d" % i for i in range(g))]
-        b += ["j%d = 1u + (xx[t%d->fe[0]] >= t%d->th[0]);" % (i, i, i) for i in range(g)]
-        for _ in range(D - 1):
-            b += ["j%d = 2u * j%d + 1u + (xx[t%d->fe[j%d]] >= t%d->th[j%d]);" % (i, i, i, i, i, i) for i in range(g)]
+             "unsigned %s;" % ", ".join("j%d = 0" % i for i in range(g))]
+        for _ in range(D):                            # also the first step (j = 0): gcc turns the simplified j = 1u + (...) into a branch
+            b += ["%s_STEP(j%d, t%d);" % (P, i, i) for i in range(g)]
         for i in range(g):
             li = "j%d - %du" % (i, NI)
             if self.has_vec:
                 b.append("for (int q = 0; q < %d; q++) acc[q] = acc[q] + t%d->lv[(%s) * %du + (unsigned)q];" % (n, i, li, n))
-            elif self.one:
-                b.append("s = s + t%d->lv[%s];" % (i, li))
             else:
-                b.append("acc[%s_OUT[%s + %d]] = acc[%s_OUT[%s + %d]] + t%d->lv[%s];" % (P, base, i, P, base, i, i, li))
+                b.append(self.add_scalar("%s + %d" % (base, i), "t%d->lv[%s]" % (i, li)))
             if self.es:
                 b.append(self.stop_line("%s + %d" % (base, i + 1)))
         return b
@@ -756,7 +969,7 @@ def _link_key(base):
 
 
 def pick_layout(m, layout="auto"):
-    """Layout gen_header uses for outer model m: "cbt" or "flat". layout "cbt" where unusable: ValueError."""
+    """Layout gen_header uses for outer model m (one of LAYOUTS). layout "cbt" or "packed" where unusable: ValueError."""
     I.verify(m)
     return _Gen(m, "x", m["dtype"]["input"], "x", layout).layout
 
@@ -771,8 +984,8 @@ def _cmt(s):
 
 def gen_header(m, name, api_input=None, layout="auto", chains=8, model_id=None, about=()):
     """IR m -> C header string. name: C identifier (function prefix).
-    api_input: input type of the functions ("f32"/"f64", default = dtype.input). layout: "auto"/"cbt"/"flat" (outer model; sub-models use auto).
-    auto: cbt where usable and at most CBT_FLAT_RATIO x the flat data, else flat. cbt where unusable: ValueError.
+    api_input: input type of the functions ("f32"/"f64", default = dtype.input).
+    layout: "auto" (rule: docs/DESIGN.md section 3) or one of LAYOUTS (ValueError where unusable); sub-models use auto.
     chains: chain count G (trees descending together).
     model_id: if given, emitted as string macro <NAME>_MODEL_ID (alphanumerics and . _ : + - only; otherwise ValueError).
     about: lines placed first in the top comment (original, version etc.)."""
@@ -820,6 +1033,10 @@ def gen_header(m, name, api_input=None, layout="auto", chains=8, model_id=None, 
               "#else",
               "#define %s_ROUNDED volatile   /* keep a product rounded on its own if multiply-add gets fused */" % P,
               "#endif"]
+    if any(x.layout == "packed" for x in g.models()):
+        o += ["#if defined(__cplusplus)", "#define %s_ALIGNED alignas(64)   /* start of a cache line */" % P,
+              "#elif defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L", "#define %s_ALIGNED _Alignas(64)" % P,
+              "#else", "#define %s_ALIGNED   /* C99: compiler default */" % P, "#endif"]
     links = set(_link_key(x.m["base"]) for x in g.models() if isinstance(x.m["base"], dict))
     pw = "multi_logit" in links or any(x.m.get("transform", {}).get("sum") == "pairwise" for x in g.models())
     nmax = max(max(x.n, x.nout) for x in g.models())
