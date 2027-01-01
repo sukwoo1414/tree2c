@@ -25,7 +25,7 @@ from tree2c.build import numpy_simd_math, read_data, unfused  # noqa: E402
 from tree2c.tests.test_engine import summary  # noqa: E402
 
 RES = []
-FAST = dict(chains=8, n_synth=3000, n_real=3000)
+FAST = dict(n_synth=3000, n_real=3000)
 
 
 def _header(m):
@@ -136,12 +136,12 @@ def main():
     print("XGBoost %s | LightGBM %s | sklearn %s" % (xgb.__version__, lgb.__version__, sklearn.__version__), flush=True)
 
     # XGBoost files
-    kept = case("xgb_reg_auto", xgb_file(reg, 120, X, y), keep=True, chains="auto", layout="cbt", data=X)
+    kept = case("xgb_reg_cbt", xgb_file(reg, 120, X, y), keep=True, layout="cbt", data=X)
     case("xgb_ubj", xgb_file(reg, 30, X, y, "ubj"), data=X)
     case("xgb_binary_logistic", xgb_file(dict(base, objective="binary:logistic", max_depth=5), 60, X, yb), data=X)
     case("xgb_softprob_3", xgb_file(dict(base, objective="multi:softprob", num_class=3, max_depth=4), 30, X, y3), data=X)
     case("xgb_softmax_argmax", xgb_file(dict(base, objective="multi:softmax", num_class=3, max_depth=4), 30, X, y3))
-    case("xgb_d14_flat", xgb_file(dict(reg, max_depth=14, min_child_weight=0), 20, X, y), chains="auto",
+    case("xgb_d14_flat", xgb_file(dict(reg, max_depth=14, min_child_weight=0), 20, X, y),
          post=lambda m: None if m["layout"] == "flat" else "layout %s" % m["layout"])
     case("xgb_api_f64", xgb_file(reg, 30, X, y), api="f64", data=X)
     Xw = np.random.default_rng(3).standard_normal((3000, 300)).astype(np.float32)
@@ -295,6 +295,19 @@ def main():
     def bump(m):
         m["check"]["margin"][7][0] = float(np.nextafter(m["check"]["margin"][7][0], np.inf))
     case("ir_wrong_check_rejected", lambda d: gb_json(d, bump), expect="builderror", chains=1, layout="flat")
+    d = tempfile.mkdtemp(prefix="tree2c_t_")                  # failed build: existing header unchanged, also with the output directory as work_dir
+    hp = os.path.join(d, "m.h")
+    tree2c.build(gb_json(d), hp, **FAST)
+    with open(hp, "rb") as f:
+        before = f.read()
+    try:
+        tree2c.build(gb_json(d, bump), hp, **dict(FAST, work_dir=d, layout="flat"))
+        msg = "no error"
+    except BuildError as e:
+        msg = str(e).splitlines()[0]
+    with open(hp, "rb") as f:
+        RES.append(("failed_build_keeps_header", msg != "no error" and f.read() == before, msg))
+    shutil.rmtree(d, ignore_errors=True)
 
     def xgb_export(d):
         p = xgb_file(dict(base, objective="binary:logistic", max_depth=4), 30, X, yb)(d)
@@ -303,22 +316,22 @@ def main():
         return q
     case("xgb_export_then_build", xgb_export, data=X)
 
-    # self-test (check) must catch a corrupted header: change the first threshold of the first tree
+    # self-test (check) must catch a corrupted header: change the boundary of the first root (th[1])
     if kept:
         out = os.path.join(kept, "out")
-        hp = os.path.join(out, "t_xgb_reg_auto.h")
+        hp = os.path.join(out, "t_xgb_reg_cbt.h")
         ok0, _ = tree2c.check(hp)
         with open(hp, encoding="utf-8") as f:
             h = f.read()
-        i = h.index("static const T_XGB_REG_AUTO_TB T_XGB_REG_AUTO_M[")
-        j = h.index("{{", i) + 2
+        i = h.index("static const T_XGB_REG_CBT_TB T_XGB_REG_CBT_M[")
+        j = h.index(",", h.index("{{", i)) + 1
         k = h.index(",", j)
         with open(hp, "w", encoding="utf-8") as f:
-            f.write(h[:j] + "0.123f" + h[k:])
+            f.write(h[:j] + "0u" + h[k:])
         ok1, _ = tree2c.check(hp)
         RES.append(("check_detects_corruption", ok0 and not ok1, "check before %s, check after changing one threshold %s"
                     % ("PASS" if ok0 else "FAIL", "PASS" if ok1 else "FAIL")))
-        tv = os.path.join(out, "t_xgb_reg_auto_testvec.bin")    # test vector of another model: must report a different model ID
+        tv = os.path.join(out, "t_xgb_reg_cbt_testvec.bin")    # test vector of another model: must report a different model ID
         with open(tv, "r+b") as f:
             f.seek(8 + 9 * 4)
             f.write(b"0123456789abcdef")

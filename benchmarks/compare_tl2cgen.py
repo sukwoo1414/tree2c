@@ -28,6 +28,7 @@ import numpy as np
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
 import tree2c  # noqa: E402
+from tree2c.ctext import C_TYPE  # noqa: E402
 from tree2c.tests.test_engine import bits_ne, ulps  # noqa: E402
 
 CFLAGS = ["-std=c11", "-O2"]
@@ -36,7 +37,7 @@ N_TRAIN = 20000
 TL2CGEN_PARAMS = {"parallel_comp": 8}
 COMPILE_LIMIT = 1800              # seconds per source file
 SCALE_TREES = (10, 100, 1000, 3000)
-CT, NP = tree2c.engine.C_TYPE, tree2c.ir.DT
+CT, NP = C_TYPE, tree2c.ir.DT
 
 BENCH_C = r"""/* Reads rows.bin, writes out.bin, prints "<back-to-back ns> <after-flush ns>". T, A, NF, NOUT from -D. */
 #define _POSIX_C_SOURCE 199309L

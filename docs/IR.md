@@ -20,7 +20,7 @@ Abbreviations:
   - Following §2 gives the margin (base plus leaf values, before averaging and output transform) to the bit.
   - Every multiplication and addition is rounded separately (no FMA), as in x86 builds of the original libraries. ARM64 builds: [COMPATIBILITY.md](COMPATIBILITY.md) §2.
   - Exception: when `base` is a sub-model, the margin contains libm `log`, `log1p`, `exp` (§3.4, §3.5) and can depend on the libm.
-- The IR defines what is computed. Layout and speed decisions belong to the engine: complete-tree padding, bitset layout, slot arrays, rewriting `<=` as `>=`.
+- The IR defines what is computed. Layout and speed decisions belong to the engine: complete-tree padding, bitset layout, slot arrays, integer comparison.
 - Numbers are kept as stored in the original model (thresholds, leaf values, comparison operators). Two changes only:
   - Normalizations that keep meaning and lose no information (§4).
   - Products computed ahead of time when bit-identical: learning rate and DART weight multiplied into leaf values.
@@ -290,5 +290,3 @@ The engine checks all of the following after reading an IR and rejects the IR on
     - `x` and `out` present, `margin` optional. Equal row counts, at least 1.
     - Row lengths as in the §3.6 table.
     - `x` values are `null` or exact in `dtype.input`. `margin` and `out` values are exact in `dtype.acc` and not NaN.
-
-The engine also rejects (`tree2c.Unsupported`) numeric thresholds that hold both an infinity and a finite value of magnitude ≥ the largest finite value of `dtype.input` on the same side.

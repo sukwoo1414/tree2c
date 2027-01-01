@@ -1,4 +1,4 @@
-"""build, check, export: model loading, test rows, expected values, candidate headers, verification, output files (docs/DESIGN.md section 4, docs/USAGE.md section 5)."""
+"""build, check, export: model loading, test rows, expected values, verification, output files (docs/USAGE.md section 5)."""
 import datetime
 import glob
 import hashlib
@@ -17,7 +17,8 @@ import numpy as np
 
 from . import engine, from_lightgbm, from_sklearn, from_xgboost, layouts
 from . import ir as I
-from .selftest import BuildError, compile_only, compile_run, gen_selftest, pin, run_exe, write_testvec
+from .engine import CHAINS
+from .selftest import BuildError, compile_run, gen_selftest, pin, write_testvec
 
 DEFAULT_CFLAGS, DEFAULT_CC, DEFAULT_CXX = "-O2", "gcc", "g++"
 FRONT_ENDS = {"xgboost": from_xgboost, "lightgbm": from_lightgbm, "sklearn": from_sklearn}
@@ -25,7 +26,6 @@ _OPTS = {"xgboost": ("rounds", "missing"), "lightgbm": ("rounds", "early_stop"),
 LAYOUTS = ("auto", *layouts.LAYOUTS)
 LANGS = {"cxx": "C++11", "c": "C99"}
 UNFUSED = "IR reference interpreter, within FMA rounding of the original"
-AUTO_CHAINS = (10, 12, 20)                                   # chain counts timed when chains="auto"
 
 
 def log(msg):
@@ -101,7 +101,7 @@ def open_model(src, rounds=None, missing=None, early_stop=None, need_ref=True):
         if need_ref and "check" not in m:
             raise BuildError("tree2c JSON has no check (expected values of the original); create it with tree2c.export")
     else:
-        has_lib = kind == "sklearn" or importlib.util.find_spec(kind) is not None
+        has_lib = importlib.util.find_spec(kind) is not None
         if need_ref and not has_lib:
             raise BuildError("%s is not installed (needed for expected values); install it, or build from a tree2c JSON made by tree2c.export where it is installed" % kind)
         F = FRONT_ENDS[kind]
@@ -354,7 +354,7 @@ def _split(out):
 
 
 def _check_args(name, api, layout, chains, ulp, core):
-    """Check build arguments before reading the original. Returns the candidate chain counts."""
+    """Check build arguments before reading the original. Returns chains as an integer."""
     pin(core)
     if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", name):
         raise BuildError("name (default: header file name) must be a C identifier: %r" % name)
@@ -364,11 +364,9 @@ def _check_args(name, api, layout, chains, ulp, core):
         raise BuildError("api must be f32 or f64: %r" % api)
     if layout not in LAYOUTS:
         raise BuildError("layout must be one of %s: %r" % (", ".join(LAYOUTS), layout))
-    if chains == "auto":
-        return AUTO_CHAINS
     if not re.fullmatch(r"0*[1-9][0-9]*", str(chains)):   # int, or text from the command line
-        raise BuildError("chains must be auto or an integer >= 1: %r" % (chains,))
-    return (int(chains),)
+        raise BuildError("chains must be an integer >= 1: %r" % (chains,))
+    return int(chains)
 
 
 def _apply_names(m, names, unnamed):
@@ -463,40 +461,6 @@ def _expected(s, d, api, real, n_synth, seed, inf_ok, nan_ok, ulp):
     return X, nrows, em, eo, expect
 
 
-def _measure(cands, work, make, stem, tv, cxx, cflags, core):
-    """Per candidate chain count: generate a header, compile as C++, run in rotation (3 times each if several candidates).
-    Time = minimum, mismatch count = maximum."""
-    reps = 3 if len(cands) > 1 else 1
-    log("compile %d candidates -> run %d times each in rotation (%s %s, C++, minimum time)%s"
-        % (len(cands), reps, cxx, cflags, ", pinned to core %s" % core if core is not None else ""))
-    exes = []
-    for g in cands:
-        dd = os.path.join(work, "chains_%d" % g)
-        make(dd, g)
-        exes.append(compile_only(dd, stem, cxx, "cxx", cflags))
-    runs = [[] for _ in cands]
-    for _ in range(reps):
-        for rr, (exe, _) in zip(runs, exes):
-            rr.append(run_exe(exe, tv, core, "cxx"))
-    results = []
-    for g, rr, (_, warn) in zip(cands, runs, exes):
-        r = dict(rr[0], chains=g, warnings=warn, passed=all(x["passed"] for x in rr))
-        r.update({k: min(x[k] for x in rr) for k in ("hot_ns", "l2_ns")})
-        r.update({k: max(x[k] for x in rr) for k in ("margin_bad", "out_bad", "both_bad")})
-        results.append(r)
-        log("  chains %2d | margin diff %d, output diff %d (max %d ulp) | hot %7.1f ns, l2 %7.1f ns"
-            % (g, r["margin_bad"], r["out_bad"], r["out_max_ulp"], r["hot_ns"], r["l2_ns"]))
-    return results
-
-
-def _choose(ok):
-    """l2 times within 3% (min 1 ns) of the best count as equal (measurement noise); among them the fastest hot, then fewer chains
-    -> stable choice for the same model."""
-    top = min(r["l2_ns"] for r in ok)
-    tol = max(0.03 * abs(top), 1.0)
-    return min((r for r in ok if r["l2_ns"] <= top + tol), key=lambda r: (r["hot_ns"], r["chains"]))
-
-
 def _publish(src_dir, out_dir, stem, tv, manifest):
     """Write the manifest, copy the four output files into the output directory under temporary names, then rename them all
     (a failed copy leaves the directory as it was)."""
@@ -517,7 +481,7 @@ def _publish(src_dir, out_dir, stem, tv, manifest):
 
 
 def build(src, out, name=None, data=None, feature_names=None, rounds=None, *, missing=None, early_stop=None, api=None,
-          layout="auto", chains="auto", cflags=DEFAULT_CFLAGS, cc=DEFAULT_CC, cxx=DEFAULT_CXX, core=None, n_real=20000, n_synth=20000, seed=0,
+          layout="auto", chains=CHAINS, cflags=DEFAULT_CFLAGS, cc=DEFAULT_CC, cxx=DEFAULT_CXX, core=None, n_real=20000, n_synth=20000, seed=0,
           ulp=2, work_dir=None):
     """Original -> header out (DIR/STEM.h) and STEM_selftest.c, STEM_testvec.bin, STEM_manifest.json next to it. Returns the manifest dict.
     On failure BuildError or Unsupported (output directory unchanged).
@@ -537,9 +501,7 @@ def build(src, out, name=None, data=None, feature_names=None, rounds=None, *, mi
     d = describe(s)
     _log_model(s, d, rounds, api)
     try:
-        lay = engine.pick_layout(m, layout)
-    except I.Unsupported:
-        raise
+        lay = engine.pick_layout(m, layout, api)
     except ValueError as e:
         raise BuildError(str(e)) from None
 
@@ -555,10 +517,8 @@ def build(src, out, name=None, data=None, feature_names=None, rounds=None, *, mi
     log("expected values: %s, margin %s, output %s" % (expect, "bit-identical" if em is not None else "not given by the original (checked via output)",
                                          "within %d ulp" % tol if eo is not None else "not checked"))
 
-    # candidates (chain counts, at most the tree count) -> measure -> choose
-    cands = sorted(set(max(1, min(g, len(m["trees"]))) for g in chains))
-    keep = work_dir is not None                       # keep the work directory (given, or candidates disagree)
-    work = work_dir or tempfile.mkdtemp(prefix="tree2c_%s_" % name)
+    # header and self-test, verified as C++ and as C99
+    work = os.path.join(work_dir, stem + "_build") if work_dir else tempfile.mkdtemp(prefix="tree2c_%s_" % name)   # never the output directory itself
     os.makedirs(work, exist_ok=True)
     tv = os.path.join(work, "%s_testvec.bin" % stem)
     write_testvec(tv, s.model_id, X, api, acc, em, eo, nrows.get("real", 0))
@@ -567,49 +527,32 @@ def build(src, out, name=None, data=None, feature_names=None, rounds=None, *, mi
         about.append("Build options: %s (not part of the model ID); boosting rounds used %s" % (
             ", ".join("%s=%s" % kv for kv in sorted(s.opts.items())) or "none", d["rounds"] or "-"))
 
-    def make(dd, g):
-        os.makedirs(dd, exist_ok=True)
-        _write(os.path.join(dd, stem + ".h"), engine.gen_header(m, name, api, lay, g, s.model_id, about))
-        _write(os.path.join(dd, stem + "_selftest.c"), gen_selftest(name, stem, api, acc, tol))
-
-    results = _measure(cands, work, make, stem, tv, cxx, cflags, core)
-    ok = [r for r in results if r["passed"]]
-    if not ok:
-        raise BuildError("all candidates differ from the original; work directory %s\n%s" % (work, results[0]["stdout"][-1500:]))
-    failed = [r["chains"] for r in results if not r["passed"]]
-    if failed:                                        # candidates from one IR must all agree: sign of an engine defect
-        log("  warning: candidates with %s chains differ from the original; using the matching ones (possible engine defect). work directory %s"
-            % (failed, work))
-        keep = True
-    best = _choose(ok)
-    g = best["chains"]
-
-    # the chosen header passed as C++; check it as C99 -> output files
-    best_dir = os.path.join(work, "chains_%d" % g)
-    verify = {"cxx": best, "c": compile_run(best_dir, stem, tv, cc, "c", cflags, core)}
-    for lang, v in verify.items():
-        log("chains %d (%s): margin diff %d, output diff %d (exact %d/%d, max %d ulp), warnings %s, %s"
-            % (g, LANGS[lang], v["margin_bad"], v["out_bad"], v["out_exact"], v["rows"] * v["nout"],
-               v["out_max_ulp"], "none" if not v["warnings"] else "yes", "PASS" if v["passed"] else "FAIL"))
-    if not verify["c"]["passed"]:
-        raise BuildError("C99 verification failed; work directory %s" % best_dir)
-    with open(os.path.join(best_dir, stem + ".h"), "rb") as f:
+    _write(os.path.join(work, stem + ".h"), engine.gen_header(m, name, api, lay, chains, s.model_id, about))
+    _write(os.path.join(work, stem + "_selftest.c"), gen_selftest(name, stem, api, acc, tol))
+    verify = {}
+    for lang, comp in (("cxx", cxx), ("c", cc)):
+        v = verify[lang] = compile_run(work, stem, tv, comp, lang, cflags, core)
+        log("%s (%s %s): margin diff %d, output diff %d (exact %d/%d, max %d ulp), warnings %s, hot %.1f ns, l2 %.1f ns, %s"
+            % (LANGS[lang], comp, cflags, v["margin_bad"], v["out_bad"], v["out_exact"], v["rows"] * v["nout"], v["out_max_ulp"],
+               "none" if not v["warnings"] else "yes", v["hot_ns"], v["l2_ns"], "PASS" if v["passed"] else "FAIL"))
+        if not v["passed"]:
+            raise BuildError("the header differs from the original (%s); work directory %s\n%s" % (LANGS[lang], work, v["stdout"][-1500:]))
+    with open(os.path.join(work, stem + ".h"), "rb") as f:
         sha = hashlib.sha256(f.read()).hexdigest()
     manifest = dict(
         name=name, stem=stem, model_id=s.model_id, source=s.label,
         options={k: I.num_out(v, k) if isinstance(v, float) else v for k, v in s.opts.items()}, **d, input_names=m["inputs"], api=api, acc=acc,
-        inf_checked=inf_ok, nan_checked=nan_ok, layout=lay, chains=g, cflags=cflags, compilers=dict(c=cc, cxx=cxx),
-        rows=nrows, expected=expect, out_ulp=tol, header_sha256=sha, failed_candidates=failed,
+        inf_checked=inf_ok, nan_checked=nan_ok, layout=lay, chains=max(1, min(chains, len(m["trees"]))), cflags=cflags, compilers=dict(c=cc, cxx=cxx),
+        rows=nrows, expected=expect, out_ulp=tol, header_sha256=sha,
         verify={lang: {k: v[k] for k in ("margin_bad", "out_bad", "out_exact", "out_max_ulp", "hot_ns", "l2_ns", "warnings")}
                 for lang, v in verify.items()},
-        candidates=[{k: r[k] for k in ("chains", "margin_bad", "out_bad", "hot_ns", "l2_ns")} for r in results],
         created=datetime.datetime.now().astimezone().isoformat(timespec="seconds"), build_seconds=round(time.time() - t_start, 1),
         format=engine.FORMAT_VERSION)
     if meta.get("category_values"):                   # categorical columns taken as codes: C input code c = list[c]
         manifest["category_values"] = meta["category_values"]
-    _publish(best_dir, out_dir, stem, tv, manifest)
-    log("done: %s/%s.h (C names %s_*, layout %s, chains %d, model ID %s) | %.1fs" % (out_dir, stem, name, lay, g, s.model_id, time.time() - t_start))
-    if not keep:
+    _publish(work, out_dir, stem, tv, manifest)
+    log("done: %s/%s.h (C names %s_*, layout %s, chains %d, model ID %s) | %.1fs" % (out_dir, stem, name, lay, manifest["chains"], s.model_id, time.time() - t_start))
+    if work_dir is None:
         shutil.rmtree(work, ignore_errors=True)
     return manifest
 

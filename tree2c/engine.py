@@ -9,107 +9,65 @@ margin is the value before mean and output transform (raw output of the original
 
 Generated code and layouts (layouts.py): docs/DESIGN.md sections 2 and 3.
 """
-import math
 import re
-
-import numpy as np
 
 from . import ir as I
 from . import layouts
-from .ctext import C_TYPE, FMAX, array, f64, lit
+from .ctext import C_TYPE, array, f64, lit, uint
 
 FORMAT_VERSION = 2                                    # header format version (<NAME>_TREE2C_FORMAT)
-LIBM_TRANSFORMS = {"sigmoid", "exp", "expm1", "softmax", "softplus", "isolation", "cum_softplus"}   # output transforms that call libm
+CHAINS = 12                                           # default chain count: trees walked together
+LIBM_CALL = re.compile(r"\b(exp|expm1|log1p|pow)f?\(")   # libm call of an output transform
 # clang (not gcc) vectorizes unrolled code onto 32-bit ARM NEON, which flushes float subnormals: the header disables NEON there
 ARM32_NEON = "#if defined(__clang__) && defined(__arm__) && (defined(__ARM_NEON) || defined(__ARM_NEON__))"
-
-
-# ------------------------------------------------------------------ boundaries
-def boundary(op, t, ct):
-    """Boundary b (value of type ct) that turns numeric node "left if x op t" into "left if x < b". x is a finite value of ct.
-    b is kept >= -MAX, so missing handling (NaN -> -inf, sent left) stays correct."""
-    T = I.DT[ct]
-    t = float(t)
-    with np.errstate(over="ignore"):
-        b = T(t)
-        if op == "<":                               # x < t <=> x < (smallest T >= t)
-            if float(b) < t:
-                b = np.nextafter(b, T(np.inf))
-        else:                                       # x <= t <=> x < (next value after largest T <= t)
-            if float(b) > t:
-                b = np.nextafter(b, T(-np.inf))
-            if not (np.isinf(b) and b > 0):
-                b = np.nextafter(b, T(np.inf))
-    return max(float(b), -FMAX[ct])
-
-
-def inf_mode(op, nodes, ct):
-    """How infinite inputs are sent the same way as in the original. op: test_op, nodes: (threshold t, boundary b) of numeric nodes.
-    For +inf and -inf separately: "keep" (compare as is) or "clamp" (compare after mapping to +-MAX), whichever holds at every node (keep first).
-    Neither holds only when thresholds hold both +-inf and a finite value of magnitude >= MAX on the same side: Unsupported."""
-    big = FMAX[ct]
-    res = []
-    for x in (math.inf, -math.inf):
-        for mode in ("keep", "clamp"):
-            xv = x if mode == "keep" else math.copysign(big, x)
-            if all((x < t if op == "<" else x <= t) == (not xv >= b) for t, b in nodes):
-                res.append(mode)
-                break
-        else:
-            raise I.Unsupported("thresholds hold both %s and a finite value of magnitude >= the largest %s" % (x, C_TYPE[ct]))
-    return tuple(res)
 
 
 # ------------------------------------------------------------------ C for one model (outer or sub-model)
 class _Gen:
     """C for one IR model (outer model or sub-model): constant arrays and functions."""
 
-    def __init__(self, m, fn, src_t, root, layout="auto", chains=8):
+    def __init__(self, m, fn, src_t, root, layout="auto", chains=CHAINS):
         """m: IR model, fn: function prefix (upper case: array prefix P), src_t: type of received values, root: outer model name (prefix of
         shared functions and macros)."""
         self.m, self.P, self.fn, self.src_t, self.root = m, fn.upper(), fn, src_t, root
         self.R = root.upper() + "_RESTRICT"
         self.RND = root.upper() + "_ROUNDED"                 # qualifier that rounds a product separately so it is not fused into an FMA (defined at the header top)
-        self.in_t, self.acc_t = m["dtype"]["input"], m["dtype"]["acc"]   # in_t is also the comparison type (input after step 1)
+        self.in_t = "f32" if src_t == "f32" else m["dtype"]["input"]   # type of xs and of the comparisons. f32 input of an f64 model: no conversion,
+        self.acc_t = m["dtype"]["acc"]                       # thresholds rounded to f32 give the same results (layouts._boundary)
         self.IN, self.A = C_TYPE[self.in_t], C_TYPE[self.acc_t]
         self.ns, self.ni, self.n, self.nt = len(m["slots"]), len(m["inputs"]), m["n_out"], len(m["trees"])   # slots, inputs, margins, trees
         self.nout = I.out_len(m)
         trees = m["trees"]
-        cats = [x for t in trees for x in t["test"] if isinstance(x, list)]
-        self.has_cat = bool(cats)
+        self.has_cat = any(isinstance(x, list) for t in trees for x in t["test"])
         self.has_lin = any("lin" in t for t in trees)
         self.has_sca = any("out" in t for t in trees)
         self.has_vec = any("out" not in t for t in trees)
-        self.inf = inf_mode(m["test_op"], {(x, self.bound(x)) for t in trees for x in t["test"] if not isinstance(x, list)}, self.in_t)
         self.G = max(1, min(int(chains), self.nt))
         self.es = m.get("early_stop")                   # if present, all trees have scalar leaves (docs/IR.md section 6.6)
         self.one = self.n == 1 and not self.has_vec     # 1 output, scalar leaves: accumulator in scalar variable s (stays in a register)
         self.need_out = self.has_sca and not self.one   # output index array OUT for scalar leaves (unused with 1 output and scalar leaves: added to s)
         # whether a libm call follows margin (output transform; for a sub-model, the outer link). If so, margin passes through volatile (acc_func step 6)
-        self.libm_after = (m.get("transform") or {}).get("name") in LIBM_TRANSFORMS
+        self.libm_after = any(LIBM_CALL.search(s) for s in self.transform())
         self.layout = layouts.choose(self, layout)
         self.sub = None
         if isinstance(m["base"], dict):
             self.sub = _Gen(m["base"]["model"], fn + "_b", self.in_t, root, "auto", chains)
             self.sub.libm_after |= m["base"]["link"] != "identity"
 
-    def bound(self, x):
-        """Boundary of threshold x."""
-        return boundary(self.m["test_op"], x, self.in_t)
-
     def arr(self, ty, nm, vals, f=str):
         """Lines of constant array <P>_<nm> (one element 0 if empty)."""
         return array(ty, "%s_%s" % (self.P, nm), [f(v) for v in vals] or ["0"])
 
     def arrays(self):
-        """Constant arrays of this model (list of C lines): encode lists, weighted_median weights, then the arrays of the layout."""
+        """Constant arrays of this model (list of C lines): encode lists, weighted_median weights, output index per tree, arrays of the layout."""
         enc = [v for e in self.m.get("encode", ()) for v in e["values"]]
         ev = self.arr("double", "EV", enc, f64) if enc and (self.nt or self.sub) else []   # encode lists concatenated (only when the input is read)
         tr = self.m.get("transform") or {}
         wm = self.arr("double", "WM", tr["w"], f64) if tr.get("name") == "weighted_median" else []
         if not self.nt:                             # no trees: no tree arrays
             return ev + wm
-        return ev + wm + self.layout.row_arrays() + self.layout.arrays()
+        out = self.arr(uint(self.n), "OUT", [t.get("out", 0) for t in self.m["trees"]]) if self.need_out else []   # vector-leaf trees: 0, not read
+        return ev + wm + out + self.layout.row_arrays() + self.layout.arrays()
 
     # -- functions
     def stop_check(self, tx):
@@ -122,7 +80,7 @@ class _Gen:
 
     def funcs(self):
         """Functions of this model (list of C lines): functions of the layout, early stopping, accumulation, output."""
-        return self.layout.funcs() + self.stop_func() + self.acc_func() + self.post_func()
+        return (self.layout.funcs() if self.nt else []) + self.stop_func() + self.acc_func() + self.post_func()
 
     def stop_func(self):
         """Early stopping condition (n_out > 1): difference of the top two acc values > gap."""
@@ -236,10 +194,8 @@ class _Gen:
             if "cap" in tr:
                 o.append("  if (%s < z) z = %s;" % (L(tr["cap"]), L(tr["cap"])))
             return o + ["  out[q] = (%s)1 / ((%s)1 + exp%s(z));" % (A, A, f), "}"]
-        if nm == "exp":
-            return ["for (int q = 0; q < %d; q++) out[q] = exp%s(acc[q]);" % (n, f)]
-        if nm == "expm1":
-            return ["for (int q = 0; q < %d; q++) out[q] = expm1%s(acc[q]);" % (n, f)]
+        if nm in ("exp", "expm1"):
+            return ["for (int q = 0; q < %d; q++) out[q] = %s%s(acc[q]);" % (n, nm, f)]
         if nm == "softmax":
             o = ["for (int q = 0; q < %d; q++) acc[q] = acc[q] / %s;" % (n, L(d)) for d in tr.get("div", ())]   # divide first, in order
             o += ["%s mx = acc[0];" % A,
@@ -390,10 +346,10 @@ def _link_key(base):
     return base["link"] + ("_seq" if base.get("sum") == "sequential" else "")
 
 
-def pick_layout(m, layout="auto"):
+def pick_layout(m, layout="auto", api_input=None):
     """Layout gen_header uses for outer model m (one of LAYOUTS). Unusable layout: ValueError."""
     I.verify(m)
-    return _Gen(m, "x", m["dtype"]["input"], "x", layout).layout.name
+    return _Gen(m, "x", api_input or m["dtype"]["input"], "x", layout).layout.name
 
 
 def _cmt(s):
@@ -404,7 +360,7 @@ def _cmt(s):
     return re.sub(r"\?(?=\?)", "? ", s).rstrip()
 
 
-def gen_header(m, name, api_input=None, layout="auto", chains=8, model_id=None, about=()):
+def gen_header(m, name, api_input=None, layout="auto", chains=CHAINS, model_id=None, about=()):
     """IR m -> C header string. name: C identifier (function prefix).
     api_input: input type of the functions ("f32"/"f64", default = dtype.input).
     layout: "auto" (rule: docs/DESIGN.md section 3) or one of LAYOUTS (ValueError where unusable); sub-models use auto.
@@ -424,14 +380,14 @@ def gen_header(m, name, api_input=None, layout="auto", chains=8, model_id=None, 
     o += [" *   %3d  %s" % (i, _cmt(s)) for i, s in enumerate(m["inputs"])]
     o += [" * Missing value = NaN. +-inf inputs take the same branches as in the original model.",
           " * Layout: %s." % "; ".join("%s, %d chains" % (x.layout.describe(), x.G) for x in g.models()),
-          " * Portable C99 or later / C++11 or later: no allocation, no global state, only <math.h>, <stdint.h>, <float.h>.",
+          " * Portable C99 or later / C++11 or later: no allocation, no global state, only <float.h>, <math.h>, <stdint.h>, <string.h>.",
           " * Needs IEEE 754 float/double evaluated in their own precision (on 32-bit x86: -msse2 -mfpmath=sse).",
           " * -ffast-math and -Ofast are rejected at compile time: they break NaN handling and summation order. Define",
           " * TREE2C_ALLOW_FAST_MATH to accept that the results may then differ from the original.",
           " */",
           "#ifndef %s_TREE2C_H" % P, "#define %s_TREE2C_H" % P,
-          "#include <float.h>", "#include <math.h>", "#include <stdint.h>",
-          "#if FLT_RADIX != 2 || FLT_MANT_DIG != 24 || DBL_MANT_DIG != 53 || (defined(FLT_EVAL_METHOD) && FLT_EVAL_METHOD != 0)",
+          "#include <float.h>", "#include <math.h>", "#include <stdint.h>", "#include <string.h>",
+          "#if FLT_RADIX != 2 || FLT_MANT_DIG != 24 || DBL_MANT_DIG != 53 || (defined(FLT_EVAL_METHOD) && FLT_EVAL_METHOD != 0 && FLT_EVAL_METHOD != 16)",
           '#error "tree2c: needs IEEE 754 float/double evaluated in their own precision (32-bit x86: -msse2 -mfpmath=sse)"',
           "#endif",
           "#if (defined(__FAST_MATH__) || (defined(__FINITE_MATH_ONLY__) && __FINITE_MATH_ONLY__)) && !defined(TREE2C_ALLOW_FAST_MATH)",
@@ -458,6 +414,8 @@ def gen_header(m, name, api_input=None, layout="auto", chains=8, model_id=None, 
         o += ["#if defined(__cplusplus)", "#define %s_ALIGNED alignas(64)   /* start of a cache line */" % P,
               "#elif defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L", "#define %s_ALIGNED _Alignas(64)" % P,
               "#else", "#define %s_ALIGNED   /* C99: compiler default */" % P, "#endif"]
+    if any(x.layout.prefetch for x in g.models()):
+        o += ["#if defined(__GNUC__)", "#define %s_PREFETCH(p) __builtin_prefetch(p)" % P, "#else", "#define %s_PREFETCH(p) ((void)0)" % P, "#endif"]
     links = set(_link_key(x.m["base"]) for x in g.models() if isinstance(x.m["base"], dict))
     pw = "multi_logit" in links or any(x.m.get("transform", {}).get("sum") == "pairwise" for x in g.models())
     nmax = max(max(x.n, x.nout) for x in g.models())

@@ -98,9 +98,7 @@ def loads(b):
     r = _Reader(b)
     try:
         v = r.value()
-    except UBJSONError:
-        raise
-    except ValueError as e:                           # non-UTF-8 string
+    except UnicodeDecodeError as e:
         raise UBJSONError("%s (position %d)" % (e, r.p)) from None
     if r.p != len(r.b):
         raise UBJSONError("trailing bytes after value (%d B)" % (len(r.b) - r.p))

@@ -7,8 +7,8 @@ from . import ir as I
 
 C_TYPE = {"f32": "float", "f64": "double"}
 SIZE = {"f32": 4, "f64": 8}
-UINT_SIZE = {"uint8_t": 1, "uint16_t": 2, "uint32_t": 4}
-FMAX = {t: float(np.finfo(T).max) for t, T in I.DT.items()}
+UINT_SIZE = {"uint8_t": 1, "uint16_t": 2, "uint32_t": 4, "uint64_t": 8}
+KEY_TYPE = {"f32": "uint32_t", "f64": "uint64_t"}     # integer type of key()
 WIDTH = 100                                           # target line length of generated C (C99 guarantees logical lines of 4095 characters)
 
 
@@ -22,6 +22,24 @@ def lit(v, t):
     return s + "f" if t == "f32" else s
 
 
+def key(v, t):
+    """Order-preserving unsigned integer of v (not NaN) in type t: a < b <=> key(a) < key(b); -0 and +0 are equal. Bits of v: all inverted if
+    negative, otherwise only the sign bit."""
+    n = 8 * SIZE[t]
+    b = bits(v + 0.0, t)
+    return b ^ ((1 << n) - 1 if b >> (n - 1) else 1 << (n - 1))
+
+
+def bits(v, t):
+    """Bits of v in type t as an unsigned integer."""
+    return int(I.DT[t](v).view("u%d" % SIZE[t]))
+
+
+def unsigned(v, t):
+    """Integer v as a C literal of KEY_TYPE[t]."""
+    return "%d%s" % (v, "u" if t == "f32" else "ull")
+
+
 def f64(v):
     """v as a C double literal."""
     return lit(v, "f64")
@@ -29,7 +47,7 @@ def f64(v):
 
 def uint(nmax):
     """Smallest unsigned C integer type holding 0..nmax."""
-    return "uint8_t" if nmax <= 0xFF else "uint16_t" if nmax <= 0xFFFF else "uint32_t"
+    return next(t for t, n in UINT_SIZE.items() if nmax >> 8 * n == 0)
 
 
 def wrap(items, indent="  "):

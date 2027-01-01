@@ -1,4 +1,4 @@
-"""Self-test of a generated header: C source, test vector, compile and run. Used by build (every candidate) and check."""
+"""Self-test of a generated header: C source, test vector, compile and run. Used by build and check."""
 import json
 import os
 import shlex
@@ -234,18 +234,6 @@ def gen_selftest(name, stem, api, acc, ulp):
 
 # ---------------------------------------------------------------- compile, run
 
-def compile_only(d, stem, compiler, lang, cflags):
-    """<d>/<stem>_selftest.c -> executable. lang = "cxx" or "c". compiler: command, may hold arguments ("gcc -m32"). Returns (executable, compiler warnings)."""
-    exe = os.path.join(d, "%s_selftest_%s" % (stem, lang))
-    std = ["-std=c99"] if lang == "c" else ["-std=c++11", "-x", "c++"]
-    cmd = shlex.split(compiler) + std + cflags.split() + ["-Wall", "-Wextra", "-pedantic", "-I" + d, "-o", exe, os.path.join(d, "%s_selftest.c" % stem)] + (
-        ["-lm"] if lang == "c" else [])
-    r = subprocess.run(cmd, capture_output=True, text=True)
-    if r.returncode != 0:
-        raise BuildError("compile failed (%s):\n%s\n%s" % (lang, " ".join(cmd), r.stderr[-3000:]))
-    return exe, r.stderr.strip()
-
-
 def pin(core):
     """Command prefix that pins to CPU core (taskset, Linux); [] for None."""
     if core is None:
@@ -255,24 +243,22 @@ def pin(core):
     return ["taskset", "-c", str(int(core))]
 
 
-def run_exe(exe, testvec, core=None, lang=""):
-    """Run the self-test -> result JSON (+ passed, stdout). No result JSON (test vector does not fit the header, etc.): BuildError, reason on the first line."""
+def compile_run(d, stem, testvec, compiler, lang, cflags, core=None):
+    """Compile <d>/<stem>_selftest.c (lang: "cxx" or "c") and run it on the test vector -> self-test result JSON (+ passed, stdout, warnings
+    = compiler warnings). No result JSON (test vector does not fit the header, etc.): BuildError, reason on the first line.
+    compiler: command, may hold arguments ("gcc -m32")."""
+    exe = os.path.join(d, "%s_selftest_%s" % (stem, lang))
+    std = ["-std=c99"] if lang == "c" else ["-std=c++11", "-x", "c++"]
+    cmd = shlex.split(compiler) + std + cflags.split() + ["-Wall", "-Wextra", "-pedantic", "-I" + d, "-o", exe, os.path.join(d, "%s_selftest.c" % stem)] + (
+        ["-lm"] if lang == "c" else [])
+    r = subprocess.run(cmd, capture_output=True, text=True)
+    if r.returncode != 0:
+        raise BuildError("compile failed (%s):\n%s\n%s" % (lang, " ".join(cmd), r.stderr[-3000:]))
+    warnings = r.stderr.strip()
     r = subprocess.run(pin(core) + [exe, testvec], capture_output=True, text=True)
-    js = None
-    for line in r.stdout.splitlines():
-        if line.startswith("{"):
-            js = json.loads(line)
+    js = next((json.loads(line) for line in r.stdout.splitlines() if line.startswith("{")), None)
     if js is None:
         why = next((ln.strip() for ln in (r.stdout + r.stderr).splitlines() if ln.strip() not in ("", "FAIL")), "no output")
         raise BuildError("self-test gave no result (%s, exit code %d): %s\n%s\n%s"
                          % (lang, r.returncode, why, r.stdout[-2000:], r.stderr[-2000:]))
-    js.update(passed=r.returncode == 0 and r.stdout.strip().endswith("PASS"), stdout=r.stdout)
-    return js
-
-
-def compile_run(d, stem, testvec, compiler, lang, cflags, core=None):
-    """Compile the self-test and run it on the test vector -> self-test result JSON (compiler warnings in "warnings")."""
-    exe, warn = compile_only(d, stem, compiler, lang, cflags)
-    js = run_exe(exe, testvec, core, lang)
-    js["warnings"] = warn
-    return js
+    return dict(js, passed=r.returncode == 0 and r.stdout.strip().endswith("PASS"), stdout=r.stdout, warnings=warnings)

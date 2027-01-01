@@ -40,15 +40,17 @@ Verification:
 | `--seed N` | seed for sampling and synthetic rows (default 0) |
 | `--ulp N` | output tolerance in ulp when the model has an output transform (default 2). The margin tolerance is always 0 |
 
-Code layout and timing ([DESIGN.md](DESIGN.md) §3, §4):
+Code layout ([DESIGN.md](DESIGN.md) §3) and compilers:
 
 | Option | Meaning |
 |---|---|
-| `--layout auto\|cbt\|packed\|flat` | layout. `auto`: by data size and tree count |
-| `--chains auto\|N` | number of trees walked together. `auto`: time 10, 12, 20 on the build machine |
+| `--layout auto\|cbt\|packed\|flat` | layout. `auto`: by data size, node kinds and tree count |
+| `--chains N` | number of trees walked together (default 12) |
 | `--cflags`, `--cc`, `--cxx` | compilers and flags for verification and timing (default `-O2`, `gcc`, `g++`). Compiler commands may hold arguments (`--cc "gcc -m32"`) |
-| `--core N` | pin timing runs to CPU core N (`taskset`, Linux only) |
-| `--work DIR` | work directory for candidate headers and executables, kept after the run. Default: a temporary directory, removed on success, kept on failure |
+| `--core N` | pin the self-test runs to CPU core N, for steadier times (`taskset`, Linux only) |
+| `--work DIR` | header, test vector and executables of the run go to `DIR/STEM_build` and are kept. Default: a temporary directory, removed on success, kept on failure |
+
+- The defaults favor back-to-back calls. For single calls with cold caches (long pauses between calls), try `--layout packed` on LightGBM and HistGradientBoosting models with 200 trees or more: cold calls up to 20% faster, back-to-back calls 5 to 15% slower.
 
 ### check
 
@@ -78,7 +80,7 @@ Writes a tree2c JSON file for building on a machine without the original library
 import tree2c
 
 manifest = tree2c.build(src, out, name=None, data=None, feature_names=None, rounds=None, *,
-                       missing=None, early_stop=None, api=None, layout="auto", chains="auto", cflags="-O2",
+                       missing=None, early_stop=None, api=None, layout="auto", chains=12, cflags="-O2",
                        cc="gcc", cxx="g++", core=None, n_real=20000, n_synth=20000, seed=0, ulp=2, work_dir=None)
 
 ir = tree2c.export(src, path=None, data=None, *, n_real=2000, n_synth=2000, seed=0, **opts)
@@ -140,9 +142,9 @@ Compilation:
 - C99 or later, or C++11 or later. Link with `-lm` (C on glibc) when the model has an output transform (sigmoid, softmax, exp, ...).
 - The header holds static data: include it in one translation unit per program to avoid duplicate tables.
 - Thread-safe: only constant static data and local variables, no allocation. Threads can call the functions at the same time.
-- C11, C++11 or later: the node array of the `packed` layout is aligned to cache lines (a few percent faster when the caches are cold). C99 works without it.
+- C11, C++11 or later: the arrays of the `cbt` layout are aligned to cache lines (a few percent faster). C99 works without it.
 - `-ffast-math` and `-Ofast` stop compilation with `#error` (they change NaN handling and summation order). Define `TREE2C_ALLOW_FAST_MATH` to compile anyway; results are then not guaranteed to match.
-- Compilers that do not evaluate float and double in their own precision (`FLT_EVAL_METHOD` ≠ 0, x87) stop with `#error`. On 32-bit x86 use `-msse2 -mfpmath=sse`.
+- Compilers that do not evaluate float and double in their own precision (x87; `FLT_EVAL_METHOD` other than 0 and 16) stop with `#error`. On 32-bit x86 use `-msse2 -mfpmath=sse`.
 - FMA contraction (`-ffp-contract=fast`, the GCC default without an ISO `-std=`) does not change results.
 - On 32-bit ARM with clang, the header functions are compiled without NEON (NEON flushes float denormals to zero).
 
@@ -153,7 +155,7 @@ Compilation:
 | `STEM.h` | the model |
 | `STEM_selftest.c` | standalone self-test (compiles as C and C++): checks the test vector and times the functions; last line `PASS` or `FAIL` |
 | `STEM_testvec.bin` | test rows with the expected margin and output of the original |
-| `STEM_manifest.json` | model ID, source, library version, build options (`options`), input names, layout and chains, compiler flags, verification results, timing of all candidates, creation time |
+| `STEM_manifest.json` | model ID, source, library version, build options (`options`), input names, layout and chains, compiler flags, verification results and times, creation time |
 
 `STEM`: file name of the header without `.h`.
 
@@ -171,7 +173,9 @@ Model ID:
   - Rows with values the original rejects are dropped. Fewer than 1000 compared rows prints a warning; zero rows fails.
 - Pass criteria: margin bit-identical; output within `--ulp`.
 - Steps:
-  1. Every candidate header (one per chain count) is compiled as C++, run on all rows and compared (including `<name>_both` against `<name>_margin` and `<name>_predict`).
-  2. The chosen header is also compiled as C99, run and compared. Compiler warnings are recorded.
-  3. Candidates from one IR must all agree. Some differing: warning, selection among the matching ones, work directory kept, list in manifest `failed_candidates`. All differing: build fails.
+  1. The header is compiled as C++, run on all rows and compared (including `<name>_both` against `<name>_margin` and `<name>_predict`).
+  2. The same as C99. Compiler warnings are recorded. Any difference: build fails, work directory kept.
+- The self-test also prints times of `<name>_margin` on the real rows (without `--data`: all test rows):
+  - `hot`: back-to-back calls over up to 2000 rows, mean per row, best of 5 passes.
+  - `l2`: one call after reading 1 MB (L2 cache flushed); mean of up to 3000 calls without the top and bottom 10%.
 - Writing: all files are written under temporary names and renamed into place after every check passes.

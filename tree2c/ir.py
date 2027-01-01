@@ -586,10 +586,8 @@ def transform(tr, acc, A):
                 z = min(z, A(tr["cap"]))
             out.append(A(one / A(one + _c("exp", A, z))))
         return out
-    if nm == "exp":
-        return [_c("exp", A, v) for v in x]
-    if nm == "expm1":
-        return [_c("expm1", A, v) for v in x]
+    if nm in ("exp", "expm1"):
+        return [_c(nm, A, v) for v in x]
     if nm == "softmax":
         for d in tr.get("div", ()):                  # divide first, in order
             x = [A(v / A(d)) for v in x]

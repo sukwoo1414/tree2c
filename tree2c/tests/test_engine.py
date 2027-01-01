@@ -3,13 +3,15 @@
 (tree2c.ir.predict).
 
 Random models mixing all IR features, on inputs mixing thresholds, NaN, +-inf and category edge values: margin and output of C and the
-interpreter are bit-identical (NaN equals NaN). Then fixed cases for branches random models miss (fixed_cases) and the API contract
-(rejected arguments, layout rule).
+interpreter are bit-identical (NaN equals NaN). Then fixed cases for branches random models miss (fixed_cases), the API contract
+(rejected arguments, layout rule) and the assembly of the tree loops (asm_checks).
 Run: python -m tree2c.tests.test_engine [--fuzz 400] [--seed 1]   (from the repository root); last line ALL PASS
 """
 import argparse
 import math
 import os
+import platform
+import re
 import subprocess
 import sys
 import tempfile
@@ -19,6 +21,7 @@ import numpy as np
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
 from tree2c import engine, ir as I, layouts  # noqa: E402
+from tree2c.ctext import C_TYPE  # noqa: E402
 
 # Compiler, optimization flags and run command come from environment variables (space-separated commands): TREE2C_TEST_CC, TREE2C_TEST_CXX
 # (default gcc, g++; e.g. "zig cc -target aarch64-linux-musl"), TREE2C_TEST_CFLAGS, TREE2C_TEST_RUN (prefix of the executable, e.g. qemu-aarch64).
@@ -49,7 +52,7 @@ def write_c(items, d, hs=None):
         with open(os.path.join(d, nm + ".h"), "w") as f:
             f.write(hs[k] if hs else engine.gen_header(m, nm, api_input=api, **kw))
         src.append('#include "%s.h"' % nm)
-        T, A, P = engine.C_TYPE[api], engine.C_TYPE[m["dtype"]["acc"]], nm.upper()
+        T, A, P = C_TYPE[api], C_TYPE[m["dtype"]["acc"]], nm.upper()
         body += ["  {",
                  '    FILE *f = fopen("%s/x%d.bin", "rb"); long long nr;' % (d, k),
                  "    if (!f || fread(&nr, sizeof nr, 1, f) != 1) return 2;",
@@ -286,11 +289,6 @@ def rand_model(rng, inputs=None, n_out=None, sub_depth=0):
         if link == "multi_logit" and rng.random() < 0.5:
             m["base"]["sum"] = "sequential"
     I.verify(m)
-    if not sub_depth:
-        try:
-            engine.pick_layout(m)
-        except I.Unsupported:                  # thresholds hold both +-inf and the largest finite value: draw again
-            return rand_model(rng)
     return m
 
 
@@ -306,7 +304,7 @@ def rand_rows(rng, m, nr):
     for s in m["slots"]:
         for v in s.get("nan_if", []):
             vals.update(_near(v))
-    vals.update([-0.0, -0.5, -0.99, -1.0, 4294967295.0, 4294967296.0, 5e9, math.nan] + list(range(14)))
+    vals.update([-0.0, -0.5, -0.99, -1.0, 4294967295.0, 4294967296.0, 5e9, math.nan, -math.nan] + list(range(14)))
     if "zero_band" in m:
         vals.update(_near(m["zero_band"]) + [-v for v in _near(m["zero_band"])])
     vals = np.array(sorted(vals, key=lambda v: (math.isnan(v), v)), np.float64)
@@ -384,23 +382,20 @@ def fixed_cases(rng):
         return m
 
     def trees(k, nslot, depth, A, full=False):
-        ts = [dict(rand_tree(rng, nslot, depth, 0.0, lambda: rand_value(rng, NP[A]), full), out=0) for _ in range(k)]
-        for t in ts:                           # no +-inf thresholds next to the largest finite value (rejected)
-            t["test"] = [x if math.isfinite(x) else 0.25 for x in t["test"]]
-        return ts
+        return [dict(rand_tree(rng, nslot, depth, 0.0, lambda: rand_value(rng, NP[A]), full), out=0) for _ in range(k)]
     out = []
-    for acc in ("f32", "f64"):              # 5 full depth-12 trees = about 40000 positions -> LC int32 (f32/f32 leaf values in TH, f32/f64 in LV)
-        out.append(("LC int32 f32/%s" % acc, model("f32", acc, 4, trees(5, 4, 12, acc, True)), "f32", {"layout": "flat", "chains": 4},
-                    "static const int32_t {P}_LC["))
+    for acc, want in (("f32", "{p}_leaf(uint32_t b)"), ("f64", "static const double {P}_LV[")):   # leaf values in TH or in LV
+        out.append(("flat f32/%s" % acc, model("f32", acc, 4, trees(5, 4, 12, acc, True)), "f32", {"layout": "flat", "chains": 4}, want))
+    out.append(("flat, 64-bit node words", model("f32", "f32", 33000, trees(1, 33000, 16, "f32", True)), "f32", {"layout": "flat"}, "static const uint64_t {P}_N["))
     out.append(("cbt depth 12", out[0][1], "f64", {"layout": "cbt", "chains": 3}, "cbt depth 12, 3 chains"))
     wide = model("f64", "f64", 140, trees(6, 140, 5, "f64"))                         # 140 slots -> FE uint16
     out += [("FE uint16 cbt", wide, "f64", {"layout": "cbt", "chains": 4}, "uint16_t fe["),
-            ("FE uint16 flat", wide, "f32", {"layout": "flat", "chains": 4}, "static const uint16_t {P}_FE["),
+            ("flat, 9-bit slot field", wide, "f32", {"layout": "flat", "chains": 4}, "n & 511u"),
             ("packed, 9-bit slot field", model("f64", "f64", 140, trees(5, 140, 8, "f64", True)), "f32", {"layout": "packed", "chains": 4}, "(n >> 8) & 511u")]
     many = trees(3, 1, 8, "f64", True)
     for i, t in enumerate(many):                                                     # 765 different boundaries in one slot -> 3 tables
         t["test"] = [(255 * i + j - 382) / 128 for j in range(255)]
-    out.append(("packed, 765 boundaries in a slot", model("f64", "f64", 1, many), "f64", {"layout": "packed", "chains": 2}, "static const uint8_t {P}_TN[3]"))
+    out.append(("packed, 765 boundaries in a slot", model("f64", "f64", 1, many), "f64", {"layout": "packed", "chains": 2}, "static const uint32_t {P}_TO[3]"))
     sub = model("f64", "f64", 2, trees(2, 2, 3, "f64"))
     out += [("0 trees", model("f32", "f32", 2, []), "f64", {}, "{P}_NTREES 0"),
             ("0 trees, early stopping", model("f64", "f64", 2, [], n=3, early_stop={"period": 1, "gap": 1.0}), "f64", {}, "{P}_NTREES 0"),
@@ -415,7 +410,7 @@ def fixed_cases(rng):
 
 
 def api_checks(rng):
-    """Invalid layout/model_id -> ValueError; layout rule (pick_layout); thresholds holding both inf and the largest finite value -> Unsupported. -> violations."""
+    """Invalid layout/model_id -> ValueError; layout rule (pick_layout). -> violations."""
     errs = []
     zero = {"inputs": ["x0", "x1"], "dtype": {"input": "f64", "acc": "f64"}, "n_out": 1, "test_op": "<=", "slots": [{"in": 0}, {"in": 1}],
             "trees": [], "base": [0.0], "reduce": "sum"}
@@ -423,8 +418,8 @@ def api_checks(rng):
     full = dict(zero, trees=[dict(rand_tree(rng, 2, D, 0.0, lambda: 0.5, True), out=0, test=[0.5] * (2 ** D - 1))])
     chain = dict(zero, trees=[{"slot": [0] * D, "test": [0.5] * D, "miss_left": [1] * D, "left": [-1 - j for j in range(D)],
                                "right": list(range(1, D)) + [-1 - D], "leaf": [0.5] * (D + 1), "out": 0}])      # one node per level: cbt pads it to 4095 nodes
-    cat, big = [dict(zero, trees=[{"slot": [0], "test": [[1, c]], "miss_left": [0], "left": [-1], "right": [-2], "leaf": [1.0, 2.0], "out": 0}] * 4)
-                for c in (70000, layouts.Packed.MAX_SET_BYTES)]
+    few, cat, big = [dict(zero, trees=[{"slot": [0], "test": [[1, c]], "miss_left": [0], "left": [-1], "right": [-2], "leaf": [1.0, 2.0], "out": 0}] * 4)
+                     for c in (3, 70000, layouts.Packed.MAX_SET_BYTES)]
     for kw in ({"layout": "CBT"}, {"model_id": 'a"b'}, {"model_id": "a\\b"}, {"model_id": "a\nb"}, {"model_id": "a??/"}, {"model_id": "a b"}):
         try:
             engine.gen_header(full, "m", **kw)
@@ -432,8 +427,8 @@ def api_checks(rng):
         except ValueError:
             pass
     for name, m, layout, want in (("full tree", full, "auto", "cbt"), ("one node per level", chain, "auto", "flat"), ("one node per level", chain, "cbt", "cbt"),
-                                  ("one node per level x 4", dict(chain, trees=chain["trees"] * 4), "auto", "packed"),
-                                  ("category 70000", cat, "auto", "flat"), ("category 70000", cat, "packed", "packed"), ("category 2^22", big, "packed", "ValueError"),
+                                  ("one node per level, above 512 KB", dict(chain, trees=chain["trees"] * 3000), "auto", "packed"),
+                                  ("category 3", few, "auto", "packed"), ("category 70000", cat, "auto", "flat"), ("category 70000", cat, "packed", "packed"), ("category 2^22", big, "packed", "ValueError"),
                                   ("0 trees", zero, "auto", "flat"), ("0 trees", zero, "cbt", "ValueError"), ("0 trees", zero, "packed", "ValueError")):
         try:
             got = engine.pick_layout(m, layout)
@@ -441,12 +436,37 @@ def api_checks(rng):
             got = "ValueError"
         if got != want:
             errs.append("layout %s, %s: %s (expected %s)" % (layout, name, got, want))
-    both = dict(zero, trees=[{"slot": [0, 1], "test": [math.inf, F64MAX], "miss_left": [0, 0], "left": [-1, -2], "right": [1, -3], "leaf": [1.0, 2.0, 3.0], "out": 0}])
-    try:
-        engine.gen_header(both, "m")
-        errs.append("thresholds inf and F64MAX not rejected")
-    except I.Unsupported:
-        pass
+    return errs
+
+
+def asm_checks(rng):
+    """Assembly at -O2: the tree loops have no branch that depends on the data (fewer conditional jumps than chains) and, on x86-64, no stack slot
+    written narrower than it is read (the load waits until the store has left the store buffer). Both cost time but change no result. -> violations."""
+    if len(CC) > 1 or RUN or platform.machine() not in ("x86_64", "AMD64", "aarch64", "arm64"):
+        print("assembly not checked: cross compiler or other CPU")
+        return []
+    jump = re.compile(r"^\s*(?:j(?!mp)\w+|b\.?(?:eq|ne|cs|cc|hs|lo|mi|pl|vs|vc|hi|ls|ge|lt|gt|le)|cbn?z|tbn?z)\s", re.M)
+    stack = re.compile(r"^\s*(mov|add|sub|cmp|and|or|xor|adc|sbb|test)(?:[zs]([bw]))?([bwlq])\s+(?:.*, *)?(-?\d*)\(%rsp\)(,?)", re.M)
+    errs, width = [], {"b": 1, "w": 2, "l": 4, "q": 8}
+    for t in ("f32", "f64"):
+        trees = [dict(rand_tree(rng, 40, 7, 0.0, lambda: 0.5, True), out=0, test=rng.normal(size=127).astype(np.float32).tolist()) for _ in range(24)]
+        m = {"inputs": ["x%d" % i for i in range(40)], "dtype": {"input": t, "acc": t}, "n_out": 1, "test_op": "<", "slots": [{"in": i} for i in range(40)],
+             "trees": trees, "base": [0.0], "reduce": "sum"}
+        for name in layouts.LAYOUTS:
+            src = engine.gen_header(m, "m", layout=name) + "%s call(const %s *x) { return m_margin(x); }\n" % (C_TYPE[t], C_TYPE[t])
+            with tempfile.TemporaryDirectory() as d:
+                with open(os.path.join(d, "m.c"), "w") as f:
+                    f.write(src)
+                subprocess.run(CC + ["-std=c99", "-O2", "-S", "-o", "m.s", "m.c"], cwd=d, check=True)
+                with open(os.path.join(d, "m.s")) as f:
+                    s = f.read()
+            jumps, wrote, read = len(jump.findall(s)), {}, {}
+            for op, src_w, w, slot, is_load in stack.findall(s):
+                by = wrote if op == "mov" and not is_load else read
+                by[slot] = max(by.get(slot, 0), width[src_w or w])
+            if not 0 < jumps < engine.CHAINS:            # 0: assembly not understood
+                errs.append("%s %s: %d conditional jumps" % (name, t, jumps))
+            errs += ["%s %s: stack slot %s written with %d bytes, read with %d" % (name, t, k or 0, wrote[k], w) for k, w in read.items() if wrote.get(k, w) < w]
     return errs
 
 
@@ -454,7 +474,7 @@ def fuzz(args):
     rng = np.random.default_rng(args.seed)
     t0 = time.time()
     bad = 0
-    stats = {"models": 0, "rows": 0, "cbt": 0, "packed": 0, "sub-models": 0, "categorical": 0, "encode": 0, "linear leaves": 0, "early stopping": 0, "mean": 0}
+    stats = {"models": 0, "rows": 0, **dict.fromkeys(layouts.LAYOUTS, 0), "sub-models": 0, "categorical": 0, "encode": 0, "linear leaves": 0, "early stopping": 0, "mean": 0}
     B = 20
     for start in range(0, args.fuzz, B):
         batch = []
@@ -462,15 +482,16 @@ def fuzz(args):
             m = rand_model(rng)
             api = ["f32", "f64"][int(rng.integers(2))]
             X = rand_rows(rng, m, ROWS)
-            kw = {"layout": ["auto", "flat", "packed", "packed"][int(rng.integers(4))], "chains": int(rng.integers(1, 17))}
-            try:
-                engine.pick_layout(m, kw["layout"])
-            except ValueError:                             # packed unusable for this model
-                kw["layout"] = "flat"
+            usable = ["auto"]
+            for name in layouts.LAYOUTS:
+                try:
+                    usable.append(engine.pick_layout(m, name))
+                except ValueError:
+                    pass
+            kw = {"layout": usable[int(rng.integers(len(usable)))], "chains": int(rng.integers(1, 17))}
             X, h = prepare(m, X, api, kw, "m%d" % len(batch))
             batch.append((str(k), m, X, api, kw, h))
-            stats["cbt"] += "Layout: cbt" in h
-            stats["packed"] += "Layout: packed" in h
+            stats[engine.pick_layout(m, kw["layout"])] += 1
             stats["models"] += 1
             stats["rows"] += len(X)
             stats["sub-models"] += isinstance(m["base"], dict)
@@ -494,10 +515,10 @@ def fuzz(args):
             errs.append("%s: %r missing from header" % (name, want))
         batch.append((name, m, X, api, kw, h))
     bad += run_batch(batch, args)
-    errs += api_checks(rng)
+    errs += api_checks(rng) + asm_checks(rng)
     for e in errs:
         print("FAIL", e, flush=True)
-    print("%d fixed cases | API contract checked | %.0f s" % (len(batch), time.time() - t0))
+    print("%d fixed cases | API contract and assembly checked | %.0f s" % (len(batch), time.time() - t0))
     return bad == 0 and not errs
 
 

@@ -2,14 +2,14 @@
 """Project-level checks: support scope, generated C, converter sources.
   scope: estimator/objective/loss lists of each library match the front-end tables. New entries in a new library
     release fail until classified. Out-of-scope estimators raise Unsupported.
-  tl2cgen: one XGBoost model converted by tree2c and tl2cgen. C source size, object size,
+  tl2cgen: one XGBoost model, metrics of benchmarks/compare_tl2cgen.py. Source size, object size,
     compile time, single-row latency (back-to-back, after cache flush).
   portability: compile per standard C99..C23 and C++11..C++23 with -pedantic-errors and strict warnings; external symbols
     libm only; no global state; #error under -ffast-math or x87 evaluation; 32-bit ARM clang does not vectorize header
     functions to NEON (NEON flushes float subnormals to zero).
     (Header ASCII and line length: test_engine checks every header.)
   source: docstring on every module, function and class; no unused names or imports.
-  structure: module import rules (front ends -> IR <- engine); engine output independent of IR meta.
+  structure: module import rules (front ends -> IR <- back end); engine output independent of IR meta.
 Run from the repo root: python -m tree2c.tests.test_project
   Last line: ALL PASS. Tests with a missing library or compiler show as skip.
   Compilers: TREE2C_TEST_COMPILERS="gcc,g++;clang,clang++" (C,C++ commands per pair; default: gcc and clang on PATH).
@@ -126,118 +126,24 @@ def scope_xgboost():
 
 
 # ------------------------------------------------------------------ tl2cgen comparison
-BENCH_C = r"""/* Single-row prediction latency: TOOL 1 = tree2c (m.h), 2 = tl2cgen (header.h + main.c) */
-#define _POSIX_C_SOURCE 199309L
-#include <math.h>
-#include <stdio.h>
-#include <stdlib.h>
-#include <string.h>
-#include <time.h>
-#if TOOL == 1
-#include "m.h"
-static __attribute__((noinline)) float call(const float *x) { return m_predict(x); }
-#else
-#include "header.h"
-static __attribute__((noinline)) float call(const float *x) {
-  union Entry d[NF];
-  float o = 0.0f;
-  for (int i = 0; i < NF; i++) {
-    if (x[i] != x[i]) d[i].missing = -1; else d[i].fvalue = x[i];
-  }
-  predict(d, 0, &o);
-  return o;
-}
-#endif
-static double now(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec * 1e9 + t.tv_nsec; }
-static int cmp(const void *a, const void *b) { double u = *(const double *)a, v = *(const double *)b; return (u > v) - (u < v); }
-int main(void) {
-  static float X[NR][NF];
-  FILE *f = fopen("rows.bin", "rb");
-  if (!f || fread(X, sizeof X, 1, f) != 1) return 2;
-  fclose(f);
-  volatile float sink = 0.0f;
-  double hot = 1e30, cold[NC];
-  for (int r = 0; r < 30; r++) {                     /* back-to-back: NR rows in order, per-row mean of the fastest of 30 passes */
-    double t0 = now();
-    for (int i = 0; i < NR; i++) sink += call(X[i]);
-    double t = (now() - t0) / NR;
-    if (t < hot) hot = t;
-  }
-  size_t nb = (size_t)64 << 20;                      /* after cache flush: read/write 64 MB, then one row; median */
-  unsigned char *buf = malloc(nb);
-  if (!buf) return 2;
-  memset(buf, 1, nb);
-  for (int c = 0; c < NC; c++) {
-    for (size_t k = 0; k < nb; k += 64) buf[k] = (unsigned char)(buf[k] + 1);
-    double t0 = now();
-    sink += call(X[c % NR]);
-    cold[c] = now() - t0;
-  }
-  qsort(cold, NC, sizeof cold[0], cmp);
-  printf("%.1f %.1f\n", hot, cold[NC / 2]);
-  free(buf);
-  return sink == 12345.0f;
-}
-"""
-
-
 def vs_tl2cgen(d):
-    """XGBoost model, 300 trees, depth 6, 30 inputs: tree2c header vs tl2cgen code, same compiler and flags (-O2). tree2c must be better on every metric."""
+    """One small model of benchmarks/compare_tl2cgen.py (XGBoost, 300 trees, depth 6, 30 inputs): tree2c must be better on every metric."""
+    if not (shutil.which("gcc") and shutil.which("size")):
+        return skip("tl2cgen: comparison", "gcc or size not found")
+    cores = sorted(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") and shutil.which("taskset") else [None]     # timing on one core
+    sys.path.insert(0, os.path.join(os.path.dirname(PKG), "benchmarks"))
     try:
-        import tl2cgen
-        import treelite
-        import xgboost as xgb
-        from tree2c.build import open_model
+        import compare_tl2cgen as C
+        C.MODELS["small"] = ("", C.xgb_model("reg:squarederror", 300, 6, 30))
+        a, b = C.run_one("small", d, cores[-1])["results"]
     except ImportError as e:
-        return skip("tl2cgen: comparison", "%s not installed" % e.name)
-    if not shutil.which("gcc"):
-        return skip("tl2cgen: comparison", "gcc not found")
-    rng = np.random.default_rng(2)
-    X = rng.normal(size=(20000, 30)).astype(np.float32)
-    X[rng.random(X.shape) < 0.05] = np.nan
-    y = np.nan_to_num(X[:, 0]) * 2 + np.sin(np.nan_to_num(X[:, 1])) + rng.normal(size=len(X)) * 0.1
-    path = os.path.join(d, "m.json")
-    xgb.train({"max_depth": 6, "eta": 0.1, "nthread": 4}, xgb.DMatrix(X, y), 300).save_model(path)
-    nr, nc = 2000, 301
-    X[:nr].tofile(os.path.join(d, "rows.bin"))
-    xd, td = os.path.join(d, "x"), os.path.join(d, "t")
-    os.makedirs(xd)
-    with open(os.path.join(xd, "m.h"), "w") as f:
-        f.write(engine.gen_header(open_model(path, need_ref=False).m, "m", api_input="f32"))
-    tl2cgen.generate_c_code(treelite.frontend.load_xgboost_model(path), dirpath=td, params={})
-    cores = sorted(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else []
-    pin = ["taskset", "-c", str(cores[-1])] if cores and shutil.which("taskset") else []     # timing on one core
-    res = {}
-    for tool, wd in ((1, xd), (2, td)):
-        with open(os.path.join(wd, "bench.c"), "w") as f:
-            f.write(BENCH_C)
-        srcs = sorted(glob.glob(os.path.join(wd, "*.c")))
-        size = sum(os.path.getsize(p) for p in glob.glob(os.path.join(wd, "*.[ch]")) if not p.endswith("bench.c"))
-        objs, t0 = [], time.perf_counter()
-        for s in srcs:
-            o = s[:-2] + ".o"
-            r = run(["gcc", "-std=c99", "-O2", "-DTOOL=%d" % tool, "-DNF=30", "-DNR=%d" % nr, "-DNC=%d" % nc, "-c", "-o", o, s], cwd=wd)
-            if r.returncode:
-                return ok("tl2cgen: comparison", False, "compile failed (%d): %s" % (tool, r.stderr[-300:]))
-            objs.append(o)
-        sec = time.perf_counter() - t0
-        obj = sum(map(os.path.getsize, objs))
-        exe = os.path.join(wd, "bench")
-        r = run(["gcc", "-o", exe] + objs + ["-lm"], cwd=wd)
-        r = r if r.returncode else run(pin + [exe], cwd=d)
-        if r.returncode:
-            return ok("tl2cgen: comparison", False, "run failed (%d): %s" % (tool, r.stderr[-300:]))
-        hot, cold = map(float, r.stdout.split())
-        res[tool] = {"smaller C (bytes)": size, "smaller object files (bytes)": obj, "faster compile (s)": sec, "faster back-to-back (ns)": hot,
-                     "faster after cache flush (ns)": cold}
-    for k in res[1]:
-        a, b = res[1][k], res[2][k]
-        ok("tl2cgen: " + k, a < b, "tree2c %s, tl2cgen %s (%.1fx)" % (_fmt(a), _fmt(b), b / a if a else float("inf")))
-
-
-def _fmt(v):
-    """Number format for the report."""
-    return "{:,}".format(v) if isinstance(v, int) else "%.2f" % v
+        return skip("tl2cgen: comparison", "%s not found" % e.name)
+    ok("tl2cgen: tree2c output = original", a["rows_differ"] == 0, "%d of %d rows differ" % (a["rows_differ"], a["rows"]))
+    for r in (a, b):
+        r["object_bytes"] = r["code_bytes"] + r["data_bytes"]
+    for name, k in (("source size (bytes)", "c_bytes"), ("object size (bytes)", "object_bytes"), ("compile time (s)", "compile_s"),
+                    ("back-to-back time (ns)", "hot_ns"), ("time after cache flush (ns)", "cold_ns")):
+        ok("tl2cgen: smaller " + name, a[k] < b[k], "tree2c %s, tl2cgen %s" % (a[k], b[k]))
 
 
 # ------------------------------------------------------------------ portability
@@ -333,7 +239,8 @@ def arm32_neon(d, names):
 
 
 def guards(d):
-    """#error under -ffast-math (TREE2C_ALLOW_FAST_MATH lifts it); #error if float/double are not evaluated at their own precision (x87)."""
+    """#error under -ffast-math (TREE2C_ALLOW_FAST_MATH lifts it); #error if float/double are not evaluated at their own precision (x87),
+    none with half-precision instructions (FLT_EVAL_METHOD 16: concerns _Float16 only)."""
     if not shutil.which("gcc"):
         return skip("portability: #error guards", "gcc not found")
     src = os.path.join(d, "guard.c")
@@ -345,7 +252,14 @@ def guards(d):
     r0, r1 = cc("-ffast-math"), cc("-ffast-math", "-DTREE2C_ALLOW_FAST_MATH")
     good = r0.returncode and "TREE2C_ALLOW_FAST_MATH" in r0.stderr and not r1.returncode
     ok("portability: -ffast-math #error, TREE2C_ALLOW_FAST_MATH lifts it", good, "" if good else (r0.stderr + r1.stderr)[:300])
-    if platform.machine() not in ("x86_64", "AMD64"):
+    x86 = platform.machine() in ("x86_64", "AMD64")
+    fp16 = ["-std=gnu11", "-mavx512fp16" if x86 else "-march=armv8.2-a+fp16"]
+    if run(["gcc", *fp16, "-E", "-x", "c", os.devnull]).returncode:
+        skip("portability: half-precision instructions", "gcc without %s" % fp16[1])
+    else:
+        r = cc(*fp16)
+        ok("portability: half-precision instructions", not r.returncode, r.stderr[:300])
+    if not x86:
         return skip("portability: x87 (FLT_EVAL_METHOD 2) #error", "not x86_64")
     r = cc("-mfpmath=387")
     good = r.returncode and "IEEE 754" in r.stderr
