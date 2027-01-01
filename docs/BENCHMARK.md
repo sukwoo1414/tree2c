@@ -1,13 +1,12 @@
 # tree2c benchmarks
 
-Ratios and the size-by-tree-count table: [README](../README.md#comparison-with-tl2cgen).
+Summary of all tools: [README](../README.md#comparison-with-other-open-source-tools).
 
 ## 1. Comparison with tl2cgen
 
 - Same models, same compiler and flags (`gcc -std=c11 -O2`), single-row calls. 7 synthetic models, 2000 test rows each.
 - tree2c: one fixed loop over constant arrays; tree nodes are array data ([DESIGN.md](DESIGN.md) §2).
 - tl2cgen: one `if`/`else` per tree node.
-- Object size in the README: machine code and data together.
 - Source size: size of the generated source files.
 
 Models:
@@ -43,7 +42,14 @@ Results:
 
 - tl2cgen differences from the original: XGBoost models up to 393 ulp; skl_hgb up to 110 ulp; skl_rf on 1212 of the 1262 rows with a NaN input (rows without NaN match).
 
-Size by tree count: XGBoost regression, depth 6, 50 inputs, first n trees of one model (table in the README). Header from `engine.gen_header` with default options (no timing).
+Size by tree count: XGBoost regression, depth 6, 50 inputs, first n trees of one model. Header from `engine.gen_header` with default options. Cells: tree2c / tl2cgen; object size: machine code and data together.
+
+| Trees | Machine code (`.text`) | Data (`.rodata`, `.data`, `.bss`) | Object size | Compile time |
+|---:|---:|---:|---:|---:|
+| 10 | 2.4 / 28 KB | 5.6 / 6.9 KB | 8.0 / 34 KB | 0.09 / 0.4 s |
+| 100 | 4.0 / 278 KB | 56 / 60 KB | 60 / 338 KB | 0.16 / 4.2 s |
+| 1,000 | 4.0 / 3,179 KB | 563 / 601 KB | 566 / 3,779 KB | 0.38 / 56.2 s |
+| 3,000 | 3.1 / 9,610 KB | 1,688 / 1,662 KB | 1,691 / 11,272 KB | 0.86 / 210.8 s |
 
 Setup:
 - Script: `python benchmarks/compare_tl2cgen.py --core N`. Prints the results and writes `results.json`. `--scaling`: size by tree count (writes `scaling.json`). Numbers depend on the machine.
@@ -109,7 +115,7 @@ Measurements for `--layout auto` ([DESIGN.md](DESIGN.md) §3). 84 models: XGBoos
 
 ## 4. Comparison with other tools
 
-Models, test rows, machine and metrics as in §1. Latency tables: [README](../README.md#comparison-with-other-tools). Each value: minimum of 5 runs, tools in rotation, separate from the runs of §1.
+Models, test rows, machine and metrics as in §1. Latency tables: [README](../README.md#comparison-with-other-open-source-tools). Each value: minimum of 5 runs, tools in rotation, separate from the runs of §1.
 
 Rows differing from original, of 2000:
 
@@ -142,7 +148,7 @@ Size (KB): machine code and data of the generated object files; for libraries th
 | tree2c | 1.1.0 | as in §1 |
 | [lignum](https://github.com/misterekkk/lignum) | 0.5.2 | interpreter, serial strategy; its compiled mode is slower on 4 of the 5 models and takes 3.0 µs on lgb_cat |
 | [TreeWalker](https://github.com/Shopify/treewalker) | 3.5.2 | Rust, `target-cpu=native` |
-| [lleaves](https://github.com/siboehm/lleaves) | commit 9ef0721, llvmlite 0.46.0 | `fblocksize` = number of trees, `fcodemodel="small"` |
+| [lleaves](https://github.com/siboehm/lleaves) | commit 9ef0721, llvmlite 0.46.0 | `fblocksize` = number of trees, `fcodemodel="small"`; with its defaults slower and not bit-identical |
 | [lgbmjit](https://github.com/markkvdb/lgbmjit) | commit 618816f | default; its tuning on the test rows gave slower code |
 | [quickforest](https://github.com/PabloMedinaBetancor/quickforest) | commit 3dc9fcb | compiled model, training rows as profile data |
 | [FastForest](https://github.com/guitargeek/XGBoost-FastForest) | commit 00b5e60 | xgb_bin: base score converted to a raw output by hand |

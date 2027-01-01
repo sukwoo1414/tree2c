@@ -6,7 +6,7 @@ Converts trained tree ensembles (XGBoost, LightGBM, scikit-learn) into one C hea
   - x86_64, i386, ARM64 and ARMv7; Linux and macOS; gcc and clang; C99 and C++11 or later.
   - `build` compares the header with the original library before writing any file. A generated self-test repeats the check on the target machine.
   - Exceptions, limited to rounding error: output transforms such as sigmoid, and three model kinds on ARM64 ([details](https://github.com/sukwoo1414/tree2c/blob/main/docs/COMPATIBILITY.md#2-results-compared-with-the-original)).
-- **Up to 13× lower latency and up to 6.5× smaller object files than tl2cgen** ([comparison](#comparison-with-tl2cgen), [other tools](#comparison-with-other-tools)).
+- **Up to 13× lower latency and up to 6.5× smaller object files than tl2cgen** ([comparison with 7 tools](#comparison-with-other-open-source-tools)).
 - **One self-contained header**: standard C headers only, no allocation, no global state, thread-safe.
 
 ## Install
@@ -131,41 +131,24 @@ Common build options:
 
 All options and the Python API: [docs/USAGE.md](https://github.com/sukwoo1414/tree2c/blob/main/docs/USAGE.md).
 
-## Comparison with tl2cgen
+## Comparison with other open-source tools
 
-7 synthetic models, same compiler and flags (`-std=c11 -O2`), single-row calls. tree2c generates one fixed loop over constant arrays; tl2cgen generates one `if`/`else` per tree node.
+7 synthetic XGBoost, LightGBM and scikit-learn models with 100 to 500 trees, single-row calls on one core (AMD Ryzen 5 PRO 4650G, gcc 15.2 `-O2`).
 
-- Object size: machine code (`.text`) and data (`.rodata`, `.data`, `.bss`).
-- Columns with ×: tl2cgen ÷ tree2c. Above 1: tree2c is smaller or faster by that factor.
+Summary. Latency and size: range of tool ÷ tree2c over the models the tool supports; above 1, tree2c is faster or smaller.
 
-| Model | Machine code (`.text`), tree2c / tl2cgen | Object size | Compile time | Back-to-back latency | Latency after cache flush | Rows differing from original, of 2000 (tree2c / tl2cgen) |
-|---|---:|---:|---:|---:|---:|---:|
-| xgb_reg | 4.9 / 1,561 KB | 6.5× | 105× | 9.7× | 6.0× | 0 / 1300 |
-| xgb_bin | 2.1 / 1,501 KB | 5.5× | 160× | 9.1× | 4.9× | 0 / 601 |
-| xgb_multi | 5.8 / 1,376 KB | 5.6× | 89× | 9.4× | 5.8× | 0 / 1727 |
-| lgb_bin | 3.9 / 1,353 KB | 3.0× | 104× | 5.5× | 3.9× | 0 / 0 |
-| lgb_cat | 3.2 / 422 KB | 2.7× | 55× | 2.0× | 2.3× | 0 / 0 |
-| skl_rf | 8.6 / 5,741 KB | 1.5× | 124× | 13× | 4.2× | 0 / 1212 |
-| skl_hgb | 2.0 / 378 KB | 2.8× | 61× | 2.3× | 2.0× | 0 / 1401 |
+| Tool | Form | Bit-identical to the original | Back-to-back latency | Latency after cache flush | Size |
+|---|---|---:|---:|---:|---:|
+| tree2c | C header | 7 of 7 models | 1 | 1 | 1 |
+| [lignum](https://github.com/misterekkk/lignum) | library, loads the model | 5 of 5 models | 2.5 to 3.4× | 1.7 to 2.2× | 9.4 to 20.8× |
+| [TreeWalker](https://github.com/Shopify/treewalker) | library, loads the model | 0 of 6 models | 1.6 to 4.7× | 1.4 to 2.3× | 5.5 to 17.5× |
+| [lleaves](https://github.com/siboehm/lleaves) | compiled model (LLVM) | 2 of 2 models | 0.99 to 2.5× | 1.4 to 2.4× | 2.1 to 2.4× |
+| [lgbmjit](https://github.com/markkvdb/lgbmjit) | library, compiles the model at load time | 2 of 2 models | 1.3 to 2.7× | 1.6 to 2.4× | 13.9 to 27.9× |
+| [quickforest](https://github.com/PabloMedinaBetancor/quickforest) | compiled model | 3 of 6 models | 2.1 to 6.8× | 2.6 to 4.7× | 1.1 to 4.4× |
+| [FastForest](https://github.com/guitargeek/XGBoost-FastForest) | library, loads the model | 0 of 3 models | 7.3 to 9.5× | 1.8 to 2.1× | 1.8 to 2.1× |
+| [tl2cgen](https://github.com/dmlc/tl2cgen) | generated C, one `if`/`else` per node | 2 of 7 models | 2.0 to 13.9× | 2.0 to 5.9× | 1.5 to 6.5× |
 
-Size by tree count (XGBoost regression, depth 6, 50 inputs). Cells: tree2c / tl2cgen.
-
-| Trees | Machine code (`.text`) | Data (`.rodata`, `.data`, `.bss`) | Object size | Compile time |
-|---:|---:|---:|---:|---:|
-| 10 | 2.4 / 28 KB | 5.6 / 6.9 KB | 8.0 / 34 KB | 0.09 / 0.4 s |
-| 100 | 4.0 / 278 KB | 56 / 60 KB | 60 / 338 KB | 0.16 / 4.2 s |
-| 1,000 | 4.0 / 3,179 KB | 563 / 601 KB | 566 / 3,779 KB | 0.38 / 56.2 s |
-| 3,000 | 3.1 / 9,610 KB | 1,688 / 1,662 KB | 1,691 / 11,272 KB | 0.86 / 210.8 s |
-
-- tree2c stores tree nodes as data, read by the same code for any number of trees. tl2cgen adds machine code for every node.
-- The machine code of tree2c varies with the layout and, for one layout, the tree depth.
-- Models, absolute numbers and setup: [docs/BENCHMARK.md](https://github.com/sukwoo1414/tree2c/blob/main/docs/BENCHMARK.md).
-
-## Comparison with other tools
-
-The same 7 models in open-source tools that advertise bit-identical results or fast single-row prediction. Time per single-row call; bold: fastest; –: model kind not supported.
-
-Back-to-back latency (µs):
+Back-to-back latency (µs). Bold: fastest; –: model not supported.
 
 | Tool | xgb_reg | xgb_bin | xgb_multi | lgb_bin | lgb_cat | skl_rf | skl_hgb |
 |---|---:|---:|---:|---:|---:|---:|---:|
@@ -191,10 +174,11 @@ Latency after cache flush (µs):
 | FastForest | 54.5 | 53.4 | 48.3 | – | – | – | – |
 | tl2cgen | 152.8 | 137.6 | 159.0 | 164.6 | 46.7 | 90.5 | 42.3 |
 
-- Bit-identical to the original library on every model a tool supports: tree2c, lignum, lleaves, lgbmjit. quickforest: XGBoost models only. TreeWalker and FastForest: none of these models. tl2cgen: the two LightGBM models.
-- lleaves runs with settings for single-row calls; with its default settings it is slower and not bit-identical.
-- lignum, TreeWalker, lgbmjit and FastForest are libraries that load a model file at run time.
-- Object sizes, rows differing, versions and settings: [docs/BENCHMARK.md](https://github.com/sukwoo1414/tree2c/blob/main/docs/BENCHMARK.md) §4.
+- Bit-identical: no difference in any of 2000 rows; last-digit differences count.
+- Size: machine code and data of the object files, or library and model file.
+- tree2c stores tree nodes as data, read by the same code for any number of trees: 2 to 4 KB of machine code for 10 to 3,000 trees. tl2cgen: 28 KB to 9.6 MB.
+- Compile time of the generated C: tree2c 0.1 to 1.6 s, tl2cgen 7 to 200 s.
+- Models, sizes, rows differing, versions and settings: [docs/BENCHMARK.md](https://github.com/sukwoo1414/tree2c/blob/main/docs/BENCHMARK.md).
 
 ## Documentation
 
@@ -204,7 +188,8 @@ Latency after cache flush (µs):
 | [docs/COMPATIBILITY.md](https://github.com/sukwoo1414/tree2c/blob/main/docs/COMPATIBILITY.md) | supported models and files, results compared with the original |
 | [docs/DESIGN.md](https://github.com/sukwoo1414/tree2c/blob/main/docs/DESIGN.md) | structure and implementation: pipeline, generated code, layouts, tests |
 | [docs/IR.md](https://github.com/sukwoo1414/tree2c/blob/main/docs/IR.md) | IR (intermediate representation) definition, conversion rules per library |
-| [docs/BENCHMARK.md](https://github.com/sukwoo1414/tree2c/blob/main/docs/BENCHMARK.md) | tl2cgen comparison (models, absolute numbers, setup), default options against the fastest header, layout choice, other tools (sizes, rows differing, settings) |
+| [docs/BENCHMARK.md](https://github.com/sukwoo1414/tree2c/blob/main/docs/BENCHMARK.md) | comparison with other tools (absolute numbers, models, setup), default options against the fastest header, layout choice |
+| [CHANGELOG.md](https://github.com/sukwoo1414/tree2c/blob/main/CHANGELOG.md) | release notes |
 
 ## License
 
