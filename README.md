@@ -6,7 +6,7 @@ Converts trained tree ensembles (XGBoost, LightGBM, scikit-learn) into one C hea
   - x86_64, i386, ARM64 and ARMv7; Linux and macOS; gcc and clang; C99 and C++11 or later.
   - `build` compares the header with the original library before writing any file. A generated self-test repeats the check on the target machine.
   - Exceptions, limited to rounding error: output transforms such as sigmoid, and three model kinds on ARM64 ([details](https://github.com/sukwoo1414/tree2c/blob/main/docs/COMPATIBILITY.md#2-results-compared-with-the-original)).
-- **Up to 8.2× lower latency and up to 6.6× smaller object files than tl2cgen** ([comparison](#comparison-with-tl2cgen), [other tools](#comparison-with-other-tools)).
+- **Up to 13× lower latency and up to 6.5× smaller object files than tl2cgen** ([comparison](#comparison-with-tl2cgen), [other tools](#comparison-with-other-tools)).
 - **One self-contained header**: standard C headers only, no allocation, no global state, thread-safe.
 
 ## Install
@@ -126,7 +126,7 @@ Common build options:
 | `--data PATH` | real input rows (`.npy`, `.parquet`, `.csv`, `.feather`) for verification and timing |
 | `--feature-names NAMES` | expected input names and order, checked against the model |
 
-- Other options can stay at their defaults. The default optimizes single calls with cold caches: within 4% of the fastest header on all 9 test models ([docs/BENCHMARK.md](https://github.com/sukwoo1414/tree2c/blob/main/docs/BENCHMARK.md) §2). For back-to-back calls, also time `--chains 12`, and `--layout flat` for large random forests.
+- Other options can stay at their defaults.
 - Give `--data` rows that represent the real input. Without them, verification and timing run on synthetic boundary rows.
 
 All options and the Python API: [docs/USAGE.md](https://github.com/sukwoo1414/tree2c/blob/main/docs/USAGE.md).
@@ -140,25 +140,25 @@ All options and the Python API: [docs/USAGE.md](https://github.com/sukwoo1414/tr
 
 | Model | Machine code (`.text`), tree2c / tl2cgen | Object size | Compile time | Back-to-back latency | Latency after cache flush | Rows differing from original, of 2000 (tree2c / tl2cgen) |
 |---|---:|---:|---:|---:|---:|---:|
-| xgb_reg | 5.0 / 1,561 KB | 6.6× | 75× | 8.2× | 5.4× | 0 / 1300 |
-| xgb_bin | 6.6 / 1,501 KB | 2.6× | 48× | 7.9× | 4.6× | 0 / 601 |
-| xgb_multi | 6.3 / 1,376 KB | 5.7× | 62× | 7.9× | 5.2× | 0 / 1727 |
-| lgb_bin | 2.5 / 1,353 KB | 3.0× | 119× | 4.9× | 3.5× | 0 / 0 |
-| lgb_cat | 2.8 / 422 KB | 2.7× | 62× | 1.9× | 2.4× | 0 / 0 |
-| skl_rf | 7.0 / 5,741 KB | 1.5× | 82× | 5.4× | 3.7× | 0 / 1212 |
-| skl_hgb | 2.2 / 378 KB | 2.7× | 53× | 2.0× | 2.2× | 0 / 1401 |
+| xgb_reg | 4.9 / 1,561 KB | 6.5× | 105× | 9.7× | 6.0× | 0 / 1300 |
+| xgb_bin | 2.1 / 1,501 KB | 5.5× | 160× | 9.1× | 4.9× | 0 / 601 |
+| xgb_multi | 5.8 / 1,376 KB | 5.6× | 89× | 9.4× | 5.8× | 0 / 1727 |
+| lgb_bin | 3.9 / 1,353 KB | 3.0× | 104× | 5.5× | 3.9× | 0 / 0 |
+| lgb_cat | 3.2 / 422 KB | 2.7× | 55× | 2.0× | 2.3× | 0 / 0 |
+| skl_rf | 8.6 / 5,741 KB | 1.5× | 124× | 13× | 4.2× | 0 / 1212 |
+| skl_hgb | 2.0 / 378 KB | 2.8× | 61× | 2.3× | 2.0× | 0 / 1401 |
 
 Size by tree count (XGBoost regression, depth 6, 50 inputs). Cells: tree2c / tl2cgen.
 
 | Trees | Machine code (`.text`) | Data (`.rodata`, `.data`, `.bss`) | Object size | Compile time |
 |---:|---:|---:|---:|---:|
-| 10 | 2.3 / 28 KB | 5.6 / 6.9 KB | 7.9 / 34 KB | 0.08 / 0.4 s |
-| 100 | 2.8 / 278 KB | 56 / 60 KB | 59 / 338 KB | 0.13 / 4.1 s |
-| 1,000 | 2.0 / 3,179 KB | 559 / 601 KB | 561 / 3,779 KB | 0.41 / 56.1 s |
-| 3,000 | 2.0 / 9,610 KB | 1,676 / 1,662 KB | 1,678 / 11,272 KB | 1.06 / 211.4 s |
+| 10 | 2.4 / 28 KB | 5.6 / 6.9 KB | 8.0 / 34 KB | 0.09 / 0.4 s |
+| 100 | 4.0 / 278 KB | 56 / 60 KB | 60 / 338 KB | 0.16 / 4.2 s |
+| 1,000 | 4.0 / 3,179 KB | 563 / 601 KB | 566 / 3,779 KB | 0.38 / 56.2 s |
+| 3,000 | 3.1 / 9,610 KB | 1,688 / 1,662 KB | 1,691 / 11,272 KB | 0.86 / 210.8 s |
 
 - tree2c stores tree nodes as data, read by the same code for any number of trees. tl2cgen adds machine code for every node.
-- The machine code of tree2c varies slightly with the layout and the number of trees walked together.
+- The machine code of tree2c varies with the layout and, for one layout, the tree depth.
 - Models, absolute numbers and setup: [docs/BENCHMARK.md](https://github.com/sukwoo1414/tree2c/blob/main/docs/BENCHMARK.md).
 
 ## Comparison with other tools
@@ -169,27 +169,27 @@ Back-to-back latency (µs):
 
 | Tool | xgb_reg | xgb_bin | xgb_multi | lgb_bin | lgb_cat | skl_rf | skl_hgb |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| tree2c | **2.07** | **1.99** | **2.30** | **4.73** | 2.07 | **3.50** | **1.96** |
-| lignum | 5.55 | 5.86 | 5.49 | 10.89 | 5.33 | – | – |
-| TreeWalker | 7.57 | 6.04 | – | 8.46 | 3.27 | 6.61 | 3.13 |
-| lleaves | – | – | – | 10.89 | **2.05** | – | – |
-| lgbmjit | – | – | – | 11.47 | 2.68 | – | – |
-| quickforest | 10.66 | 8.89 | 11.85 | 13.60 | 4.09 | 9.50 | – |
-| FastForest | 15.57 | 12.33 | 15.60 | – | – | – | – |
-| tl2cgen | 16.77 | 15.64 | 18.45 | 23.22 | 4.00 | 18.69 | 3.73 |
+| tree2c | **1.63** | **1.69** | **1.94** | **4.35** | 2.01 | **1.40** | **1.59** |
+| lignum | 5.56 | 5.83 | 5.54 | 10.96 | 5.34 | – | – |
+| TreeWalker | 7.68 | 6.01 | – | 8.46 | 3.26 | 6.50 | 3.13 |
+| lleaves | – | – | – | 10.79 | **1.99** | – | – |
+| lgbmjit | – | – | – | 11.56 | 2.67 | – | – |
+| quickforest | 10.73 | 8.99 | 11.80 | 13.62 | 4.11 | 9.48 | – |
+| FastForest | 15.58 | 12.35 | 15.59 | – | – | – | – |
+| tl2cgen | 16.84 | 15.81 | 18.52 | 23.52 | 4.07 | 19.48 | 3.87 |
 
 Latency after cache flush (µs):
 
 | Tool | xgb_reg | xgb_bin | xgb_multi | lgb_bin | lgb_cat | skl_rf | skl_hgb |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| tree2c | **27.7** | **29.1** | **30.3** | **44.2** | **19.1** | **23.8** | **19.5** |
-| lignum | 57.2 | 51.1 | 53.5 | 71.6 | 36.7 | – | – |
-| TreeWalker | 58.6 | 51.0 | – | 63.9 | 28.7 | 46.3 | 27.7 |
-| lleaves | – | – | – | 99.2 | 28.8 | – | – |
-| lgbmjit | – | – | – | 101.0 | 33.3 | – | – |
-| quickforest | 120.4 | 91.3 | 116.4 | 132.4 | 52.4 | 79.3 | – |
-| FastForest | 55.4 | 54.3 | 48.2 | – | – | – | – |
-| tl2cgen | 152.7 | 133.7 | 154.5 | 161.5 | 45.1 | 88.1 | 41.9 |
+| tree2c | **25.8** | **28.1** | **27.2** | **42.0** | **20.1** | **21.0** | **20.7** |
+| lignum | 56.7 | 51.5 | 53.9 | 72.9 | 36.8 | – | – |
+| TreeWalker | 58.3 | 51.1 | – | 64.3 | 29.1 | 46.2 | 28.1 |
+| lleaves | – | – | – | 101.7 | 29.1 | – | – |
+| lgbmjit | – | – | – | 101.5 | 33.2 | – | – |
+| quickforest | 122.1 | 91.1 | 117.8 | 133.1 | 52.6 | 80.5 | – |
+| FastForest | 54.5 | 53.4 | 48.3 | – | – | – | – |
+| tl2cgen | 152.8 | 137.6 | 159.0 | 164.6 | 46.7 | 90.5 | 42.3 |
 
 - Bit-identical to the original library on every model a tool supports: tree2c, lignum, lleaves, lgbmjit. quickforest: XGBoost models only. TreeWalker and FastForest: none of these models. tl2cgen: the two LightGBM models.
 - lleaves runs with settings for single-row calls; with its default settings it is slower and not bit-identical.
@@ -202,7 +202,7 @@ Latency after cache flush (µs):
 |---|---|
 | [docs/USAGE.md](https://github.com/sukwoo1414/tree2c/blob/main/docs/USAGE.md) | command line options, Python API, generated C API, output files, verification |
 | [docs/COMPATIBILITY.md](https://github.com/sukwoo1414/tree2c/blob/main/docs/COMPATIBILITY.md) | supported models and files, results compared with the original |
-| [docs/DESIGN.md](https://github.com/sukwoo1414/tree2c/blob/main/docs/DESIGN.md) | structure and implementation: pipeline, generated code, layouts, candidate selection, tests |
+| [docs/DESIGN.md](https://github.com/sukwoo1414/tree2c/blob/main/docs/DESIGN.md) | structure and implementation: pipeline, generated code, layouts, tests |
 | [docs/IR.md](https://github.com/sukwoo1414/tree2c/blob/main/docs/IR.md) | IR (intermediate representation) definition, conversion rules per library |
 | [docs/BENCHMARK.md](https://github.com/sukwoo1414/tree2c/blob/main/docs/BENCHMARK.md) | tl2cgen comparison (models, absolute numbers, setup), default options against the fastest header, layout choice, other tools (sizes, rows differing, settings) |
 
